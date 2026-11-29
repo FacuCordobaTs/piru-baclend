@@ -57,6 +57,9 @@ import {
     filtraPorPedidos, SEGMENTOS_LISTADO, ORDENES_LISTADO, type FiltrosListado,
 } from '../lib/clientes-listado'
 import { actividadPuntosPorClientes } from '../lib/puntos'
+import {
+    ANTIGUEDAD_MINIMA_MS, contarPedidosSinDespachar, despacharPedidosSinDespachar,
+} from '../lib/pedidos-sin-despachar'
 
 const clientesRoute = new Hono()
 
@@ -103,6 +106,17 @@ clientesRoute.get('/indice-pos', requirePosConsulta, async (c) => {
     c.header('Cache-Control', 'private, no-store')
     console.info('[pos_indice]', { restauranteId, filas: data.length, duracionMs: Math.round(performance.now() - inicio) })
     return c.json({ success: true, data })
+})
+
+// Pedidos viejos que nunca pasaron por "Despachar": el listado no los cuenta.
+clientesRoute.get('/pedidos-sin-despachar', async (c) => {
+    const cantidad = await contarPedidosSinDespachar(drizzle(pool), Number((c as any).user.id))
+    return c.json({ success: true, data: { cantidad, antiguedadMinimaHoras: ANTIGUEDAD_MINIMA_MS / 3600000 } })
+})
+
+clientesRoute.post('/pedidos-sin-despachar/despachar', async (c) => {
+    const despachados = await despacharPedidosSinDespachar(drizzle(pool), Number((c as any).user.id))
+    return c.json({ success: true, data: { despachados } })
 })
 
 // Los parámetros del listado se leen con tolerancia: un valor que no sirve se

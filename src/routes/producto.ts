@@ -12,6 +12,7 @@ import { errorImagenDataUrl, leerImagenesExtra, MAX_IMAGENES_EXTRA, resolverImag
 import { descargarImagenRemota, ImagenRemotaInvalida } from '../lib/imagenes-remotas'
 import { esImagenProductoPropia, guardarImagenProductoImportada } from '../lib/producto-imagenes-r2'
 import { quitarProductosEjemplo } from '../lib/productos-ejemplo-db'
+import { productoCanjeable } from '../lib/puntos-variantes'
 
 
 const R2_ACCOUNT_ID = process.env.R2_ACCOUNT_ID;
@@ -217,6 +218,8 @@ const createProductSchema = z.object({
     id: z.number().optional(),
     nombre: z.string().min(1).max(255),
     precio: z.number().min(0),
+    // Costo de canje propio: null = el del producto, 0 = no se canjea; sin el campo se conserva.
+    puntosNecesarios: z.number().int().min(0).max(2147483647).nullable().optional(),
   })).optional(),
   variantesSecundarias: z.array(z.object({
     id: z.number().optional(),
@@ -256,6 +259,8 @@ const updateProductSchema = z.object({
     id: z.number().optional(),
     nombre: z.string().min(1).max(255),
     precio: z.number().min(0),
+    // Costo de canje propio: null = el del producto, 0 = no se canjea; sin el campo se conserva.
+    puntosNecesarios: z.number().int().min(0).max(2147483647).nullable().optional(),
   })).optional(),
   variantesSecundarias: z.array(z.object({
     id: z.number().optional(),
@@ -378,6 +383,7 @@ const productoRoute = new Hono()
               nombre: VarianteProductoTable.nombre,
               precio: VarianteProductoTable.precio,
               grupo: VarianteProductoTable.grupo,
+              puntosNecesarios: VarianteProductoTable.puntosNecesarios,
             })
             .from(VarianteProductoTable)
             .where(eq(VarianteProductoTable.productoId, p.id)),
@@ -410,7 +416,7 @@ const productoRoute = new Hono()
     return guardarProductoAtomico(async (db) => {
     const restauranteId = (c as any).user.id
     const { activo, nombre, descripcion, precio, image, imagenesExtra, categoriaId, ingredienteIds, agregadoIds, agregadoIdsSecundarios, etiquetas, puntosGanados, puntosNecesarios, descuento, descuentoFechaInicio, descuentoFechaFin, variantes, variantesSecundarias, tituloVariantesPrimarias, tituloVariantesSecundarias, tituloExtrasPrimarios, tituloExtrasSecundarios, permiteNota, tituloNota, eventoSucursalId } = c.req.valid('json')
-    if (c.req.valid('json').soloCanjePuntos && puntosNecesarios <= 0) {
+    if (c.req.valid('json').soloCanjePuntos && !productoCanjeable(puntosNecesarios, variantes ?? [])) {
       return c.json({ success: false, message: 'Un producto sólo canjeable debe tener un costo en puntos mayor a cero' }, 400)
     }
 
@@ -486,6 +492,7 @@ const productoRoute = new Hono()
           nombre: v.nombre,
           precio: v.precio.toString(),
           grupo: 1,
+          puntosNecesarios: v.puntosNecesarios ?? null,
         }))
       )
     }
@@ -620,7 +627,13 @@ const productoRoute = new Hono()
         ? await db.select({ puntosNecesarios: ProductoPuntosTable.puntosNecesarios }).from(ProductoPuntosTable)
           .where(and(eq(ProductoPuntosTable.productoId, id), eq(ProductoPuntosTable.restauranteId, restauranteId))).limit(1)
         : []
-      if ((puntosNecesarios ?? configPuntos?.puntosNecesarios ?? 0) <= 0) {
+      // El costo puede estar en las variantes: las enviadas (sin `puntosNecesarios`, conservan el guardado) o las actuales.
+      const guardadas = await db.select({ id: VarianteProductoTable.id, puntosNecesarios: VarianteProductoTable.puntosNecesarios, activo: VarianteProductoTable.activo })
+        .from(VarianteProductoTable).where(and(eq(VarianteProductoTable.productoId, id), eq(VarianteProductoTable.grupo, 1)))
+      const variantesFinales = variantes === undefined
+        ? guardadas
+        : variantes.map(v => ({ puntosNecesarios: v.puntosNecesarios !== undefined ? v.puntosNecesarios : (guardadas.find(g => g.id === v.id)?.puntosNecesarios ?? null) }))
+      if (!productoCanjeable(puntosNecesarios ?? configPuntos?.puntosNecesarios ?? 0, variantesFinales)) {
         return c.json({ success: false, message: 'Un producto sólo canjeable debe tener un costo en puntos mayor a cero' }, 400)
       }
     }
@@ -723,6 +736,7 @@ const productoRoute = new Hono()
               nombre: variante.nombre, 
               precio: variante.precio.toString(),
               grupo: 1,
+              ...(variante.puntosNecesarios !== undefined ? { puntosNecesarios: variante.puntosNecesarios } : {}),
             })
             .where(and(
               eq(VarianteProductoTable.id, variante.id),
@@ -735,6 +749,7 @@ const productoRoute = new Hono()
             nombre: variante.nombre,
             precio: variante.precio.toString(),
             grupo: 1,
+            puntosNecesarios: variante.puntosNecesarios ?? null,
           });
         }
       }
@@ -996,6 +1011,7 @@ const productoRoute = new Hono()
               nombre: VarianteProductoTable.nombre,
               precio: VarianteProductoTable.precio,
               grupo: VarianteProductoTable.grupo,
+              puntosNecesarios: VarianteProductoTable.puntosNecesarios,
             })
             .from(VarianteProductoTable)
             .where(eq(VarianteProductoTable.productoId, p.id)),

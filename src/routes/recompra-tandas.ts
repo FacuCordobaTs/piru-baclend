@@ -2,7 +2,7 @@ import { Hono } from 'hono'
 import { zValidator } from '@hono/zod-validator'
 import { z } from 'zod'
 import { drizzle } from 'drizzle-orm/mysql2'
-import { and, asc, desc, eq, gte, inArray, isNotNull, ne, sql } from 'drizzle-orm'
+import { and, asc, desc, eq, gte, inArray, isNotNull, isNull, ne, or, sql } from 'drizzle-orm'
 import { pool } from '../db'
 import { authMiddleware } from '../middleware/auth'
 import { requireModulo } from '../middleware/modulo'
@@ -71,12 +71,13 @@ import { registrarMensajeChat } from '../lib/whatsapp-chats'
 import {
   inicioDelDiaAr,
   LIMITE_DIARIO_VINCULADO,
+  LINEA_PRINCIPAL,
+  lineaDelNumero,
+  lineasConectadas,
   llamarServicio,
-  mismaLinea,
   PAUSA_ENVIO_MS,
   vinculadoActivo,
 } from '../lib/whatsapp-vinculado'
-import { whatsappVinculado as VinculadoTable } from '../db/schema'
 import { asegurarCampanasMaestras } from './marketing'
 
 const MS_HORA = 60 * 60 * 1000
@@ -554,7 +555,7 @@ export function crearRecompraTandasRoute() {
           texto: textos.texto,
           textoPlantilla: textos.textoPlantilla,
           motivos: m.motivos,
-          datos: datosDe(m.perfil, ctx.localTanda.puntos != null),
+          datos: datosDe(m.perfil, ctx.localTanda.puntos != null, m.sinBeneficio),
           beneficioTipo: m.beneficio.tipo,
           beneficioValor: String(m.beneficio.tipo === 'puntos' ? m.beneficio.puntos : 'valor' in m.beneficio ? m.beneficio.valor : 0),
           beneficioEtiqueta: m.beneficioEtiqueta,
@@ -834,62 +835,81 @@ async function leerTanda(db: Db, restauranteId: number, tandaId: number) {
 //
 // Sólo para tandas manuales de locales sin avisos automáticos y con el WhatsApp vinculado. El dueño
 // lo pide una vez; los mensajes salen de a uno, con pausas, y como mucho LIMITE_DIARIO_VINCULADO por
-// día entre todas las tandas. Lo que no entra hoy sale mañana (tick en index.ts).
+// día y por línea (cada número vinculado tiene su propio tope). Lo que no entra hoy sale mañana
+// (tick en index.ts). Cada línea manda en paralelo con las demás; dentro de una, de a uno.
 
-async function enviadosHoyVinculado(db: Db, restauranteId: number) {
+async function enviadosHoyVinculado(db: Db, restauranteId: number, linea: number) {
+  // Los mensajes de antes de las líneas por sucursal no guardan la línea: eran de la principal.
+  const deLaLinea = linea === LINEA_PRINCIPAL
+    ? or(isNull(MensajeTable.vinculadoSucursalId), eq(MensajeTable.vinculadoSucursalId, LINEA_PRINCIPAL))
+    : eq(MensajeTable.vinculadoSucursalId, linea)
   const [fila] = await db.select({ n: sql<number>`COUNT(*)` }).from(MensajeTable).where(and(
     eq(MensajeTable.restauranteId, restauranteId),
     eq(MensajeTable.canalEnvio, 'vinculado'),
     gte(MensajeTable.enviadoAt, inicioDelDiaAr()),
+    deLaLinea,
   ))
   return Number(fila?.n ?? 0)
 }
 
-/** La tanda sólo puede salir sola si su número es el que está vinculado (nunca desde otro). */
+/** La tanda sólo puede salir sola desde la línea vinculada con su mismo número (nunca desde otra). */
 async function estadoVinculadoTanda(db: Db, restauranteId: number, tanda: { numeroEnvio: string | null; envioVinculadoAt: Date | null }) {
-  if (!(await vinculadoActivo(db, restauranteId))) return null
-  const [vinc] = await db.select({ telefono: VinculadoTable.telefono }).from(VinculadoTable)
-    .where(eq(VinculadoTable.restauranteId, restauranteId)).limit(1)
+  const lineas = await lineasConectadas(db, restauranteId)
+  if (lineas.size === 0) return null
   const local = await cargarLocal(db, restauranteId)
   const numeroTanda = tanda.numeroEnvio ?? local?.whatsappNumber ?? null
-  const mismoNumero = !numeroTanda || mismaLinea(numeroTanda, vinc?.telefono)
+  const linea = lineaDelNumero(lineas, numeroTanda)
   return {
-    disponible: mismoNumero,
-    telefono: vinc?.telefono ?? null,
+    disponible: linea != null,
+    linea,
+    telefono: linea != null ? (lineas.get(linea) ?? null) : null,
     automatico: Boolean(tanda.envioVinculadoAt),
-    enviadosHoy: await enviadosHoyVinculado(db, restauranteId),
+    enviadosHoy: linea != null ? await enviadosHoyVinculado(db, restauranteId, linea) : 0,
     limiteDiario: LIMITE_DIARIO_VINCULADO,
   }
 }
 
-const enviandoVinculado = new Set<number>()
+const enviandoVinculado = new Set<string>()
 const esperar = (ms: number) => new Promise((r) => setTimeout(r, ms))
 
-/** Manda lo pendiente de las tandas marcadas del local hasta el tope de hoy. Una corrida por local. */
+/** Manda lo pendiente de las tandas marcadas del local hasta el tope de hoy: una corrida por línea. */
 export async function procesarEnviosVinculados(restauranteId: number) {
-  if (enviandoVinculado.has(restauranteId)) return
-  enviandoVinculado.add(restauranteId)
   const db = drizzle(pool)
   try {
     const tandas = await db.select().from(TandaTable).where(and(
       eq(TandaTable.restauranteId, restauranteId), isNotNull(TandaTable.envioVinculadoAt),
     )).orderBy(asc(TandaTable.envioVinculadoAt))
+    const porLinea = new Map<number, typeof tandas>()
     for (const tanda of tandas) {
       const estado = await estadoVinculadoTanda(db, restauranteId, tanda)
       if (!estado) return
-      if (!estado.disponible) {
+      if (estado.linea == null) {
         await db.update(TandaTable).set({ envioVinculadoAt: null }).where(eq(TandaTable.id, tanda.id))
         continue
       }
+      porLinea.set(estado.linea, [...(porLinea.get(estado.linea) ?? []), tanda])
+    }
+    await Promise.all([...porLinea].map(([linea, deLaLinea]) => procesarLinea(db, restauranteId, linea, deLaLinea)))
+  } catch (error: any) {
+    console.error('[tandas] Error en el envío por WhatsApp vinculado', { restauranteId, code: error?.code })
+  }
+}
+
+async function procesarLinea(db: Db, restauranteId: number, linea: number, tandas: Array<typeof TandaTable.$inferSelect>) {
+  const clave = `${restauranteId}:${linea}`
+  if (enviandoVinculado.has(clave)) return
+  enviandoVinculado.add(clave)
+  try {
+    for (const tanda of tandas) {
       const pendientes = await db.select().from(MensajeTable).where(and(
         eq(MensajeTable.restauranteId, restauranteId), eq(MensajeTable.tandaId, tanda.id), eq(MensajeTable.estado, 'pendiente'),
       )).orderBy(MensajeTable.orden)
       for (const m of pendientes) {
-        if (!(await vinculadoActivo(db, restauranteId))) return
-        if (await enviadosHoyVinculado(db, restauranteId) >= LIMITE_DIARIO_VINCULADO) return
+        if (!(await vinculadoActivo(db, restauranteId, linea))) return
+        if (await enviadosHoyVinculado(db, restauranteId, linea) >= LIMITE_DIARIO_VINCULADO) return
         const [sigue] = await db.select({ at: TandaTable.envioVinculadoAt }).from(TandaTable).where(eq(TandaTable.id, tanda.id)).limit(1)
         if (!sigue?.at) break
-        const resultado = await enviarUnoVinculado(db, restauranteId, m)
+        const resultado = await enviarUnoVinculado(db, restauranteId, linea, m)
         if (resultado === 'cortar') return
         if (resultado === 'enviado') await esperar(PAUSA_ENVIO_MS[0] + Math.random() * (PAUSA_ENVIO_MS[1] - PAUSA_ENVIO_MS[0]))
       }
@@ -899,9 +919,9 @@ export async function procesarEnviosVinculados(restauranteId: number) {
       if (Number(n) === 0) await db.update(TandaTable).set({ envioVinculadoAt: null }).where(eq(TandaTable.id, tanda.id))
     }
   } catch (error: any) {
-    console.error('[tandas] Error en el envío por WhatsApp vinculado', { restauranteId, code: error?.code })
+    console.error('[tandas] Error en el envío por WhatsApp vinculado', { restauranteId, linea, code: error?.code })
   } finally {
-    enviandoVinculado.delete(restauranteId)
+    enviandoVinculado.delete(clave)
   }
 }
 
@@ -913,7 +933,7 @@ export async function reanudarEnviosVinculados() {
   for (const { restauranteId } of filas) void procesarEnviosVinculados(restauranteId)
 }
 
-async function enviarUnoVinculado(db: Db, restauranteId: number, m: typeof MensajeTable.$inferSelect): Promise<'enviado' | 'salteado' | 'cortar'> {
+async function enviarUnoVinculado(db: Db, restauranteId: number, linea: number, m: typeof MensajeTable.$inferSelect): Promise<'enviado' | 'salteado' | 'cortar'> {
   const [cliente] = await db.select({ optOut: ClienteTable.marketingOptOut }).from(ClienteTable)
     .where(and(eq(ClienteTable.restauranteId, restauranteId), eq(ClienteTable.id, m.clienteId))).limit(1)
   const desde = new Date(Date.now() - VENTANA_TOPE_DIAS * MS_DIA)
@@ -940,18 +960,18 @@ async function enviarUnoVinculado(db: Db, restauranteId: number, m: typeof Mensa
 
   // Se reclama el mensaje antes de mandarlo: si el dueño lo abrió a mano mientras tanto, no sale dos veces.
   const ahora = new Date()
-  const [reclamo] = await db.update(MensajeTable).set({ estado: 'enviado', canalEnvio: 'vinculado', enviadoAt: ahora, errorEnvio: null })
+  const [reclamo] = await db.update(MensajeTable).set({ estado: 'enviado', canalEnvio: 'vinculado', vinculadoSucursalId: linea, enviadoAt: ahora, errorEnvio: null })
     .where(and(eq(MensajeTable.restauranteId, restauranteId), eq(MensajeTable.id, m.id), eq(MensajeTable.estado, 'pendiente'))) as any
   if (!reclamo?.affectedRows) return 'salteado'
 
-  const envio = await llamarServicio<{ id?: string; error?: string }>(restauranteId, 'enviar', {
+  const envio = await llamarServicio<{ id?: string; error?: string }>(restauranteId, linea, 'enviar', {
     telefono: m.telefono, texto: m.texto, imagenUrl: m.imagenUrl || undefined,
   })
   if (!envio.ok || !envio.data.id) {
     const sinWhatsapp = envio.status === 422
     await db.update(MensajeTable).set(sinWhatsapp
-      ? { estado: 'descartado', canalEnvio: null, enviadoAt: null, errorEnvio: 'Ese número no tiene WhatsApp' }
-      : { estado: 'pendiente', canalEnvio: null, enviadoAt: null, errorEnvio: 'WhatsApp vinculado no disponible' })
+      ? { estado: 'descartado', canalEnvio: null, vinculadoSucursalId: null, enviadoAt: null, errorEnvio: 'Ese número no tiene WhatsApp' }
+      : { estado: 'pendiente', canalEnvio: null, vinculadoSucursalId: null, enviadoAt: null, errorEnvio: 'WhatsApp vinculado no disponible' })
       .where(and(eq(MensajeTable.restauranteId, restauranteId), eq(MensajeTable.id, m.id)))
     if (sinWhatsapp) {
       await activarBeneficio(db, restauranteId, m, false)

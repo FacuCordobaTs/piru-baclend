@@ -4,6 +4,7 @@ import {
   carritoRep,
   componerTextos,
   elegibles,
+  elegirParaTanda,
   planificarTanda,
   preparar,
   type ClienteTanda,
@@ -79,6 +80,31 @@ describe('tandas de recompra', () => {
     const vip = asign[perfiles.findIndex((p) => p.cliente.id === 1)]
     const perdido = asign[perfiles.findIndex((p) => p.cliente.id === 3)]
     expect(vip.beneficio.costo).toBeLessThan(perdido.beneficio.costo)
+  })
+
+  test('reserva lugar en la tanda para los que se atrasaron, aunque los al día tengan más puntaje', () => {
+    const alDia = Array.from({ length: 8 }, (_, i) => cliente(200 + i, [9, 9, 9, 9, 9, 9, 9], 60000))
+    const atrasados = Array.from({ length: 4 }, (_, i) => cliente(300 + i, [40 + i, 9, 9, 9], 15000))
+    const e = elegibles([...alDia, ...atrasados], productos, populares, AHORA)
+    // Por puntaje solo, los 5 primeros son todos al día.
+    expect(e.perfiles.slice(0, 5).every((p) => p.segmento === 'vip')).toBe(true)
+    const tanda = elegirParaTanda(e.perfiles, 6)
+    expect(tanda).toHaveLength(6)
+    expect(tanda.filter((p) => p.segmento !== 'vip').length).toBe(2)
+    // Sin atrasados, la tanda se llena igual por puntaje.
+    expect(elegirParaTanda(e.perfiles.filter((p) => p.segmento === 'vip'), 6)).toHaveLength(6)
+  })
+
+  test('un atrasado que se queda sin beneficio por plata no se explica como "vuelve solo"', () => {
+    const e = elegibles(base, productos, populares, AHORA)
+    const plan = planificarTanda({ elegibles: e.perfiles, cantidad: 4, presupuesto: 1500, local: { ...local, deliveryFee: 0 }, productos, semilla: 2, ahora: AHORA })
+    const perdido = plan.find((m) => m.perfil.cliente.id === 3)!
+    expect(perdido.beneficio.tipo).toBe('ninguno')
+    expect(perdido.sinBeneficio).toBe('presupuesto_agotado')
+    expect(perdido.motivos.at(-1)).toContain('no alcanzó el presupuesto')
+    const vip = plan.find((m) => m.perfil.cliente.id === 1)!
+    expect(vip.sinBeneficio).toBe('no_lo_necesita')
+    expect(vip.motivos.at(-1)).toContain('dentro de su ritmo')
   })
 
   test('con el club activo los beneficios son puntos y respetan el techo', () => {

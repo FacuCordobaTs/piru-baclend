@@ -250,6 +250,32 @@ export function elegibles(
   return { perfiles, enSuMomento: perfiles.filter((p) => p.momento >= 0.9).length }
 }
 
+/** Los que se atrasaron respecto de su propio ritmo: los que más necesitan el mensaje (y el beneficio). */
+export const ATRASADOS: ReadonlySet<SegmentoCliente> = new Set(['en_riesgo', 'dormido', 'perdido'])
+/** Parte de la tanda reservada para los atrasados, si los hay: el orden por puntaje sólo favorece a los que están al día. */
+export const CUPO_ATRASADOS = 0.35
+
+/**
+ * Los `cantidad` clientes de la tanda. El puntaje premia el momento, así que solo llenaría la tanda
+ * de clientes al día (que van sin beneficio) y dejaría afuera a los que se están yendo. Por eso una
+ * parte se reserva para los atrasados de mejor puntaje; el resto se completa por puntaje. Respeta el
+ * orden original.
+ */
+export function elegirParaTanda(perfiles: PerfilTanda[], cantidad: number): PerfilTanda[] {
+  const n = Math.max(0, Math.min(cantidad, TANDA_MAXIMO, perfiles.length))
+  const cupo = Math.round(n * CUPO_ATRASADOS)
+  const elegidos = new Set<PerfilTanda>()
+  for (const p of perfiles) {
+    if (elegidos.size >= cupo) break
+    if (ATRASADOS.has(p.segmento)) elegidos.add(p)
+  }
+  for (const p of perfiles) {
+    if (elegidos.size >= n) break
+    elegidos.add(p)
+  }
+  return perfiles.filter((p) => elegidos.has(p))
+}
+
 export interface Preparacion {
   elegibles: number
   recomendado: number
@@ -265,7 +291,7 @@ export function preparar(e: Elegibles): Preparacion {
   const total = e.perfiles.length
   const maximo = Math.min(total, TANDA_MAXIMO)
   const recomendado = Math.min(maximo, Math.max(Math.min(5, maximo), Math.min(25, e.enSuMomento)))
-  const top = e.perfiles.slice(0, recomendado)
+  const top = elegirParaTanda(e.perfiles, recomendado)
   const ticketPromedio = top.length ? top.reduce((s, p) => s + p.ticket, 0) / top.length : 0
   return {
     elegibles: total,
@@ -354,10 +380,8 @@ export function asignarBeneficios(perfiles: PerfilTanda[], local: LocalTanda, pr
   const ops = perfiles.map((p) => opciones(p, local))
   const elegido = perfiles.map(() => 0)
   let gastado = 0
-  let bloqueadoPorPresupuesto = new Set<number>()
   for (;;) {
     let mejor: { i: number; j: number; ratio: number } | null = null
-    bloqueadoPorPresupuesto = new Set()
     for (let i = 0; i < n; i++) {
       const actual = ops[i][elegido[i]]
       for (let j = elegido[i] + 1; j < ops[i].length; j++) {
@@ -366,7 +390,7 @@ export function asignarBeneficios(perfiles: PerfilTanda[], local: LocalTanda, pr
         if (delta <= 0 || op.costo > tope) continue
         const ratio = (ganancia(perfiles[i], op) - ganancia(perfiles[i], actual)) / delta
         if (ratio < RETORNO_MINIMO) continue
-        if (gastado + delta > presupuesto) { bloqueadoPorPresupuesto.add(i); continue }
+        if (gastado + delta > presupuesto) continue
         if (!mejor || ratio > mejor.ratio) mejor = { i, j, ratio }
       }
     }
@@ -374,12 +398,14 @@ export function asignarBeneficios(perfiles: PerfilTanda[], local: LocalTanda, pr
     gastado += ops[mejor.i][mejor.j].costo - ops[mejor.i][elegido[mejor.i]].costo
     elegido[mejor.i] = mejor.j
   }
-  return perfiles.map((_, i) => {
+  return perfiles.map((p, i) => {
     const beneficio = ops[i][elegido[i]]
-    return {
-      beneficio,
-      sinBeneficio: beneficio.tipo !== 'ninguno' ? null : bloqueadoPorPresupuesto.has(i) ? 'presupuesto_agotado' : 'no_lo_necesita',
-    }
+    if (beneficio.tipo !== 'ninguno') return { beneficio, sinBeneficio: null }
+    // Sin beneficio: o ninguno rendía lo suficiente (no le hace falta), o alguno rendía pero no entró
+    // en el presupuesto o en su parte razonable de él. Lo segundo no es "no lo necesita": un perdido
+    // de ticket alto puede quedar afuera por plata, y el porqué tiene que decirlo.
+    const rendia = ops[i].some((op) => op.costo > 0 && ganancia(p, op) / op.costo >= RETORNO_MINIMO)
+    return { beneficio, sinBeneficio: rendia ? 'presupuesto_agotado' : 'no_lo_necesita' }
   })
 }
 
@@ -570,6 +596,8 @@ export interface MensajePlanificado {
   angulo: Angulo
   beneficio: Beneficio
   beneficioEtiqueta: string | null
+  /** Por qué va sin beneficio (null si lleva uno). */
+  sinBeneficio: MotivoSinBeneficio | null
   saludo: string
   gancho: string
   linea: string | null
@@ -632,9 +660,13 @@ function motivosDe(p: PerfilTanda, a: Asignacion, angulo: Angulo, local: LocalTa
     if (a.sinBeneficio === 'sin_presupuesto') {
       m.push(local.puntos ? 'Sin bonus: le recordamos lo que suma en el club.' : 'Va sin beneficio: elegiste no invertir en esta tanda.')
     } else if (a.sinBeneficio === 'presupuesto_agotado') {
-      m.push('Va sin beneficio: el presupuesto rindió más en clientes con más riesgo de no volver.')
+      m.push(ATRASADOS.has(p.segmento) || p.segmento === 'nuevo'
+        ? 'Va sin beneficio: le convenía uno, pero no alcanzó el presupuesto de la tanda. Con más presupuesto lo recibe.'
+        : 'Va sin beneficio: el presupuesto rindió más en clientes con más riesgo de no volver.')
+    } else if (p.cadencia != null && (p.segmento === 'vip' || p.segmento === 'activo')) {
+      m.push(`Va sin beneficio: está dentro de su ritmo (pide cada ~${p.cadencia} días y lleva ${p.diasDesdeUltimo}); suele volver solo y el mensaje alcanza.`)
     } else {
-      m.push('Va sin beneficio: pide seguido y suele volver solo; el mensaje alcanza.')
+      m.push('Va sin beneficio: un descuento no cambiaría mucho que vuelva; el mensaje alcanza.')
     }
   } else if (b.tipo === 'envio_gratis') {
     m.push(`Envío gratis (${pesos(b.costo)}): casi siempre pide delivery; ${razon[p.segmento]}.`)
@@ -663,7 +695,7 @@ export function planificarTanda(params: {
 }): MensajePlanificado[] {
   const ahora = params.ahora ?? Date.now()
   const hoy = diaAR(ahora)
-  const elegidos = params.elegibles.slice(0, Math.max(0, Math.min(params.cantidad, TANDA_MAXIMO)))
+  const elegidos = elegirParaTanda(params.elegibles, params.cantidad)
   const asignaciones = asignarBeneficios(elegidos, params.local, params.presupuesto)
   const azar = rng(params.semilla)
   const v = new Variedad(azar)
@@ -716,6 +748,7 @@ export function planificarTanda(params: {
       angulo,
       beneficio: a.beneficio,
       beneficioEtiqueta: etiquetaBeneficio(a.beneficio),
+      sinBeneficio: a.sinBeneficio,
       saludo: v.elegir('saludo', SALUDOS),
       gancho,
       linea,
@@ -763,9 +796,11 @@ export interface DatosMensaje {
   favorito: string | null
   puntos: number | null
   esVip: boolean
+  /** Por qué va sin beneficio (null si lleva uno). Las tandas anteriores no lo tienen. */
+  sinBeneficio: MotivoSinBeneficio | null
 }
 
-export function datosDe(p: PerfilTanda, conPuntos: boolean): DatosMensaje {
+export function datosDe(p: PerfilTanda, conPuntos: boolean, sinBeneficio: MotivoSinBeneficio | null = null): DatosMensaje {
   return {
     pedidos: p.pedidos,
     totalGastado: Math.round(p.totalGastado),
@@ -776,5 +811,6 @@ export function datosDe(p: PerfilTanda, conPuntos: boolean): DatosMensaje {
     favorito: p.favorito?.producto.nombre ?? null,
     puntos: conPuntos ? Math.trunc(p.cliente.puntos) : null,
     esVip: p.esVip,
+    sinBeneficio,
   }
 }

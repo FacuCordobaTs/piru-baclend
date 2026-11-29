@@ -9,11 +9,36 @@
 //   2. Mandar solas las tandas de recompra, con un tope diario para cuidar el número del local.
 //
 // El servicio filtra todo lo demás (otros chats, grupos, mensajes propios) antes de avisar.
+//
+// Líneas: la tienda manda cada pedido al WhatsApp de su sucursal si tiene uno propio, y si no al
+// del local. Cada uno de esos números se vincula aparte: la línea 0 es la principal del local y la
+// línea N, la de la sucursal N con WhatsApp propio (`lineaDeSucursal`).
 
 import { timingSafeEqual } from 'node:crypto'
 import { and, eq, sql } from 'drizzle-orm'
 import { cliente as ClienteTable, whatsappVinculado as VinculadoTable } from '../db/schema'
 import { MODULE_KEYS, tieneModuloActivo } from './modulos'
+
+/** 0 = la línea principal del local; N = la sucursal N con WhatsApp propio. */
+export const LINEA_PRINCIPAL = 0
+
+export interface SucursalLinea {
+  id: number
+  activo: boolean
+  whatsappEnabled: boolean
+  whatsappNumber: string | null
+}
+
+/**
+ * La línea a la que la tienda manda el pedido de una sucursal. Es la misma regla que
+ * `whatsappPropioDeSucursal` (routes/public.ts) y el checkout de mesa (websocket/manager.ts):
+ * sucursal activa con WhatsApp habilitado y número cargado → la suya; si no, la del local.
+ */
+export function lineaDeSucursal(sucursal: SucursalLinea | null | undefined): number {
+  return sucursal && sucursal.activo && sucursal.whatsappEnabled && sucursal.whatsappNumber?.trim()
+    ? sucursal.id
+    : LINEA_PRINCIPAL
+}
 
 /**
  * Mensajes de recompra por día que salen solos desde el WhatsApp vinculado. WhatsApp no publica un
@@ -45,11 +70,12 @@ export type EstadoSesion =
 
 export async function llamarServicio<T = any>(
   restauranteId: number,
+  linea: number,
   accion: '' | 'vincular' | 'desvincular' | 'enviar',
   cuerpo?: unknown,
 ): Promise<{ ok: boolean; status: number; data: T }> {
   if (!servicioConfigurado()) return { ok: false, status: 503, data: { error: 'sin_servicio' } as T }
-  const ruta = `${URL_SERVICIO}/sesiones/${restauranteId}${accion ? `/${accion}` : ''}`
+  const ruta = `${URL_SERVICIO}/sesiones/${restauranteId}${accion ? `/${accion}` : ''}${linea ? `?sucursal=${linea}` : ''}`
   try {
     const res = await fetch(ruta, {
       method: accion ? 'POST' : 'GET',
@@ -69,18 +95,51 @@ export async function vinculadoAplica(db: any, restauranteId: number): Promise<b
   return !(await tieneModuloActivo(db, restauranteId, MODULE_KEYS.AVISOS_AUTOMATICOS_WHATSAPP))
 }
 
-/** Vinculado, conectado y aplicable. Lee la DB: no llama al servicio (se usa en la tienda pública). */
-export async function vinculadoActivo(db: any, restauranteId: number): Promise<boolean> {
-  if (!servicioConfigurado()) return false
-  const [fila] = await db.select({ conectado: VinculadoTable.conectado }).from(VinculadoTable)
-    .where(eq(VinculadoTable.restauranteId, restauranteId)).limit(1)
-  if (!fila?.conectado) return false
-  return vinculadoAplica(db, restauranteId)
+/**
+ * Líneas vinculadas, conectadas y aplicables del local (línea → número). Lee la DB: no llama al
+ * servicio (se usa en la tienda pública). Vacío si el servicio no está configurado o el local tiene
+ * los avisos automáticos.
+ */
+export async function lineasConectadas(db: any, restauranteId: number): Promise<Map<number, string | null>> {
+  const lineas = new Map<number, string | null>()
+  if (!servicioConfigurado()) return lineas
+  const filas: Array<{ sucursalId: number; telefono: string | null }> = await db
+    .select({ sucursalId: VinculadoTable.sucursalId, telefono: VinculadoTable.telefono })
+    .from(VinculadoTable)
+    .where(and(eq(VinculadoTable.restauranteId, restauranteId), eq(VinculadoTable.conectado, true)))
+  if (filas.length === 0 || !(await vinculadoAplica(db, restauranteId))) return lineas
+  for (const f of filas) lineas.set(Number(f.sucursalId), f.telefono)
+  return lineas
 }
 
-export async function guardarEstado(db: any, restauranteId: number, conectado: boolean, telefono: string | null) {
-  await db.insert(VinculadoTable).values({ restauranteId, conectado, telefono, updatedAt: new Date() })
+/** Esa línea está vinculada, conectada y aplica. */
+export async function vinculadoActivo(db: any, restauranteId: number, linea = LINEA_PRINCIPAL): Promise<boolean> {
+  return (await lineasConectadas(db, restauranteId)).has(linea)
+}
+
+export async function guardarEstado(db: any, restauranteId: number, linea: number, conectado: boolean, telefono: string | null) {
+  await db.insert(VinculadoTable).values({ restauranteId, sucursalId: linea, conectado, telefono, updatedAt: new Date() })
     .onDuplicateKeyUpdate({ set: { conectado, telefono, updatedAt: new Date() } })
+}
+
+/**
+ * Para la tienda: si el celular llega con el mensaje del pedido. `porSucursal` dice, para cada
+ * sucursal pública, si su línea está vinculada. `local` es true sólo si TODAS las líneas a las que
+ * puede ir un pedido lo están (la principal y la de cada sucursal): es lo que leen las tiendas que
+ * todavía no miran la sucursal elegida, que así nunca dejan de pedir el celular de más.
+ */
+export function pedidosPorVinculado(lineas: Map<number, unknown>, sucursales: SucursalLinea[]) {
+  const porSucursal: Record<number, boolean> = {}
+  for (const s of sucursales) porSucursal[s.id] = lineas.has(lineaDeSucursal(s))
+  const local = lineas.has(LINEA_PRINCIPAL) && sucursales.every((s) => porSucursal[s.id])
+  return { local, porSucursal }
+}
+
+/** La línea vinculada cuyo número es `numero` (una tanda sale sólo desde su propio número). */
+export function lineaDelNumero(lineas: Map<number, string | null>, numero: string | null | undefined): number | null {
+  if (!numero) return lineas.has(LINEA_PRINCIPAL) ? LINEA_PRINCIPAL : null
+  for (const [linea, telefono] of lineas) if (mismaLinea(numero, telefono)) return linea
+  return null
 }
 
 /** Dígitos de un número; una línea argentina se identifica por sus últimos 10. */

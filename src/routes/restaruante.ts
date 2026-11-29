@@ -218,6 +218,7 @@ restauranteRoute.get('/profile', async (c) => {
               precio: VarianteProductoTable.precio,
               productoId: VarianteProductoTable.productoId,
               grupo: VarianteProductoTable.grupo,
+              puntosNecesarios: VarianteProductoTable.puntosNecesarios,
             })
             .from(VarianteProductoTable)
             .where(inArray(VarianteProductoTable.productoId, productoIds))

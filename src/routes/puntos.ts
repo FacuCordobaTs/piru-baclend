@@ -7,7 +7,8 @@ import { authMiddleware } from '../middleware/auth'
 import { requireModulo } from '../middleware/modulo'
 import { MODULE_KEYS } from '../lib/modulos'
 import { and, eq } from 'drizzle-orm'
-import { producto, productoPuntos } from '../db/schema'
+import { producto, productoPuntos, varianteProducto } from '../db/schema'
+import { productoCanjeable } from '../lib/puntos-variantes'
 import {
   ajusteManualPuntos,
   guardarConfiguracionPuntos,
@@ -26,15 +27,27 @@ puntosRoute.use('*', authMiddleware)
 puntosRoute.put('/productos/:id', requireModulo(MODULE_KEYS.PUNTOS_CLIENTES),
   zValidator('param', z.object({ id: z.coerce.number().int().positive() })),
   zValidator('json', z.object({ puntosGanados: z.number().int().min(0).max(2147483647),
-    puntosNecesarios: z.number().int().min(0).max(2147483647) }).strict()), async c => {
+    puntosNecesarios: z.number().int().min(0).max(2147483647),
+    // Costo de canje por variante primaria: null = el del producto, 0 = no se canjea. Opcional.
+    variantes: z.array(z.object({
+      id: z.number().int().positive(),
+      puntosNecesarios: z.number().int().min(0).max(2147483647).nullable(),
+    }).strict()).max(200).optional() }).strict()), async c => {
     const db = drizzle(pool)
     const restauranteId = Number((c as any).user.id)
     const productoId = c.req.valid('param').id
-    const datos = c.req.valid('json')
+    const { variantes, ...datos } = c.req.valid('json')
     const [item] = await db.select({ id: producto.id, soloCanjePuntos: producto.soloCanjePuntos }).from(producto)
       .where(and(eq(producto.id, productoId), eq(producto.restauranteId, restauranteId))).limit(1)
     if (!item) return c.json({ success: false, message: 'Producto no encontrado' }, 404)
-    if (item.soloCanjePuntos && datos.puntosNecesarios <= 0) {
+    const guardadas = await db.select({ id: varianteProducto.id, puntosNecesarios: varianteProducto.puntosNecesarios, activo: varianteProducto.activo })
+      .from(varianteProducto).where(and(eq(varianteProducto.productoId, productoId), eq(varianteProducto.grupo, 1)))
+    if (variantes?.some(v => !guardadas.some(g => g.id === v.id))) {
+      return c.json({ success: false, message: 'La variante no pertenece al producto' }, 400)
+    }
+    const enviadas = new Map((variantes ?? []).map(v => [v.id, v.puntosNecesarios]))
+    const variantesFinales = guardadas.map(g => ({ ...g, puntosNecesarios: enviadas.has(g.id) ? enviadas.get(g.id)! : g.puntosNecesarios }))
+    if (item.soloCanjePuntos && !productoCanjeable(datos.puntosNecesarios, variantesFinales)) {
       return c.json({ success: false, message: 'Un producto sólo canjeable debe tener un costo en puntos mayor a cero' }, 400)
     }
     await db.transaction(async tx => {
@@ -42,8 +55,12 @@ puntosRoute.put('/productos/:id', requireModulo(MODULE_KEYS.PUNTOS_CLIENTES),
         .where(and(eq(productoPuntos.productoId, productoId), eq(productoPuntos.restauranteId, restauranteId))).limit(1)
       if (existente) await tx.update(productoPuntos).set(datos).where(and(eq(productoPuntos.id, existente.id), eq(productoPuntos.restauranteId, restauranteId)))
       else await tx.insert(productoPuntos).values({ restauranteId, productoId, ...datos })
+      for (const v of variantes ?? []) {
+        await tx.update(varianteProducto).set({ puntosNecesarios: v.puntosNecesarios })
+          .where(and(eq(varianteProducto.id, v.id), eq(varianteProducto.productoId, productoId), eq(varianteProducto.grupo, 1)))
+      }
     })
-    return c.json({ success: true, data: { productoId, ...datos } })
+    return c.json({ success: true, data: { productoId, ...datos, ...(variantes ? { variantes } : {}) } })
   })
 
 const decimalString = z.union([z.string(), z.number()]).transform((val) => {

@@ -1,6 +1,7 @@
 // schema.ts
 import {
   mysqlTable,
+  primaryKey,
   text,
   char,
   varchar,
@@ -547,6 +548,9 @@ export const varianteProducto = mysqlTable("variante_producto", {
   // 1 = variante primaria con precio absoluto; 2 = segunda elección cuyo precio es un adicional.
   grupo: int("grupo").default(1).notNull(),
   activo: boolean("activo").default(true).notNull(),
+  // Costo de canje propio de la variante primaria (grupo 1). NULL = usa el de `producto_puntos`;
+  // 0 = esta variante no se canjea. Reglas en `lib/puntos-variantes.ts`.
+  puntosNecesarios: int("puntos_necesarios"),
   createdAt: timestamp("created_at").defaultNow().notNull(),
 });
 
@@ -2528,6 +2532,8 @@ export const recompraTandaMensaje = mysqlTable("recompra_tanda_mensaje", {
   canalEnvio: mysqlEnum("canal_envio", ["wa_me", "api", "vinculado"]),
   enviadoAt: timestamp("enviado_at"),
   proveedorMessageId: varchar("proveedor_message_id", { length: 255 }),
+  /** Línea vinculada desde la que salió un mensaje 'vinculado' (0 = principal). */
+  vinculadoSucursalId: int("vinculado_sucursal_id"),
   errorEnvio: varchar("error_envio", { length: 255 }),
   createdAt: timestamp("created_at").defaultNow().notNull(),
 }, (table) => [
@@ -2568,9 +2574,14 @@ export const whatsappChatMensaje = mysqlTable("whatsapp_chat_mensaje", {
 
 // WhatsApp del local vinculado como dispositivo (servicio `wa-vinculado/`, whatsmeow). Lo escribe el
 // servicio por `/api/whatsapp-vinculado/evento`; el backend lo lee sin llamarlo (tienda pública).
+// Una fila por línea: sucursalId 0 = el WhatsApp principal del local; N = la sucursal N con WhatsApp
+// propio (no es FK: 0 no es una sucursal).
 export const whatsappVinculado = mysqlTable("whatsapp_vinculado", {
-  restauranteId: int("restaurante_id").primaryKey().references(() => restaurante.id),
+  restauranteId: int("restaurante_id").references(() => restaurante.id).notNull(),
+  sucursalId: int("sucursal_id").default(0).notNull(),
   conectado: boolean("conectado").default(false).notNull(),
   telefono: varchar("telefono", { length: 32 }),
   updatedAt: timestamp("updated_at").defaultNow().notNull(),
-});
+}, (table) => [
+  primaryKey({ columns: [table.restauranteId, table.sucursalId] }),
+]);

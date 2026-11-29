@@ -1,5 +1,5 @@
 import { calcularBeneficioCupon } from '../lib/cupones'
-import { vinculadoActivo } from '../lib/whatsapp-vinculado'
+import { lineasConectadas, pedidosPorVinculado } from '../lib/whatsapp-vinculado'
 import { sucursalPublica } from '../lib/sucursales-operacion'
 import { Hono, type Context } from 'hono'
 import { pool } from '../db'
@@ -37,6 +37,7 @@ import {
 } from '../lib/puntos'
 import { estaPausadoPorSuscripcion } from '../lib/suscripciones'
 import { resolverBonusPuntosPedido } from '../lib/puntos-beneficios-pedido'
+import { puntosCanjeVariante } from '../lib/puntos-variantes'
 import { salirDeColaPorPedido } from '../lib/motor-recompra'
 import { atribuirPedidoMarketingBestEffort } from '../lib/marketing-atribucion'
 import { aplicarOfertaProducto, ofertaProductoEstaVigente, type OfertaProductoCampana } from '../lib/campana-oferta'
@@ -251,6 +252,19 @@ const protegerAltaPedidoPublico = async (c: any, next: () => Promise<void>) => {
 publicRoute.use('/delivery/create', protegerAltaPedidoPublico)
 publicRoute.use('/takeaway/create', protegerAltaPedidoPublico)
 
+/** El celular llega con el mensaje del pedido vaya a la sucursal que vaya (ver pedidosPorVinculado). */
+async function todasLasLineasVinculadas(db: any, restauranteId: number): Promise<boolean> {
+    const lineas = await lineasConectadas(db, restauranteId)
+    if (lineas.size === 0) return false
+    const sucursales = await db.select({
+        id: SucursalTable.id,
+        activo: SucursalTable.activo,
+        whatsappEnabled: SucursalTable.whatsappEnabled,
+        whatsappNumber: SucursalTable.whatsappNumber,
+    }).from(SucursalTable).where(sucursalPublica(restauranteId))
+    return pedidosPorVinculado(lineas, sucursales).local
+}
+
 async function whatsappPropioDeSucursal(
     db: any,
     restauranteId: number,
@@ -433,7 +447,7 @@ const obtenerRestaurantePublico = async (c: Context) => {
                 .map(({ id, nombre, horaInicio, horaFin }) => ({ id, nombre, horaInicio, horaFin }))
         }
 
-        const sucursales = await db
+        const sucursalesRaw = await db
             .select({
                 id: SucursalTable.id,
                 nombre: SucursalTable.nombre,
@@ -442,9 +456,22 @@ const obtenerRestaurantePublico = async (c: Context) => {
                 direccionLng: SucursalTable.direccionLng,
                 direccionCiudad: SucursalTable.direccionCiudad,
                 transferenciaAlias: SucursalTable.transferenciaAlias,
+                activo: SucursalTable.activo,
+                whatsappEnabled: SucursalTable.whatsappEnabled,
+                whatsappNumber: SucursalTable.whatsappNumber,
             })
             .from(SucursalTable)
             .where(sucursalPublica(restauranteId))
+        // WhatsApp vinculado por línea: cada sucursal dice si su pedido llega a un WhatsApp vinculado
+        // (entonces el celular sale del mensaje y la tienda no lo pide).
+        const vinculadoPedidos = pedidosPorVinculado(
+            await lineasConectadas(db, restauranteId).catch(() => new Map<number, string | null>()),
+            sucursalesRaw,
+        )
+        const sucursales = sucursalesRaw.map(({ activo: _a, whatsappEnabled: _e, whatsappNumber: _n, ...s }) => ({
+            ...s,
+            whatsappVinculadoPedidos: vinculadoPedidos.porSucursal[s.id] === true,
+        }))
 
         // Productos sin joins (evita bug Drizzle orderSelectedFields con leftJoin null)
         const productosRaw = await db
@@ -498,6 +525,8 @@ const obtenerRestaurantePublico = async (c: Context) => {
                             nombre: VarianteProductoTable.nombre,
                             precio: VarianteProductoTable.precio,
                             grupo: VarianteProductoTable.grupo,
+                            // Costo de canje propio (null = el del producto). Aditivo.
+                            puntosNecesarios: VarianteProductoTable.puntosNecesarios,
                         })
                         .from(VarianteProductoTable)
                         .where(eq(VarianteProductoTable.productoId, p.id))
@@ -632,7 +661,9 @@ const obtenerRestaurantePublico = async (c: Context) => {
                     metodosPago: metodosPagoPublicos,
                     avisosWhatsappClienteEnabled,
                     // Sin avisos y con el WhatsApp del local vinculado, el número sale del mensaje del pedido.
-                    whatsappVinculadoPedidos: !avisosWhatsappClienteEnabled && await vinculadoActivo(db, restauranteId).catch(() => false),
+                    // true sólo si todas las líneas (principal y sucursales con WhatsApp propio) están
+                    // vinculadas; con algunas, la tienda decide por la sucursal elegida (`sucursales[]`).
+                    whatsappVinculadoPedidos: !avisosWhatsappClienteEnabled && vinculadoPedidos.local,
                     // Aditivo: los storefronts viejos lo ignoran. Sólo tiene efecto
                     // si además hay zonas especiales activas.
                     permitirPrePedidosZonasEspeciales: zonasEspecialesHabilitadas
@@ -793,7 +824,7 @@ publicRoute.get('/sala/join/:token', async (c) => {
                 restaurante: {
                     ...restaurante[0],
                     avisosWhatsappClienteEnabled,
-                    whatsappVinculadoPedidos: !avisosWhatsappClienteEnabled && await vinculadoActivo(db, sala[0].restauranteId!).catch(() => false),
+                    whatsappVinculadoPedidos: !avisosWhatsappClienteEnabled && await todasLasLineasVinculadas(db, sala[0].restauranteId!).catch(() => false),
                 },
             }
         }, 200)
@@ -1113,10 +1144,12 @@ publicRoute.post('/delivery/create', zValidator('json', createDeliverySchema), a
                 return c.json({ message: 'Este producto sólo se puede canjear por puntos', success: false }, 400)
             }
             if (item.esCanjePuntos) {
-                if (!row.puntos || row.puntos.puntosNecesarios <= 0) {
+                // La variante elegida puede tener su propio costo (lib/puntos-variantes.ts).
+                const costoCanje = puntosCanjeVariante(row.puntos?.puntosNecesarios, item.varianteId ? variantesMap.get(item.varianteId) : null)
+                if (costoCanje <= 0) {
                     return c.json({ message: 'El producto no es canjeable por puntos', success: false }, 400)
                 }
-                puntosUsados += row.puntos.puntosNecesarios * item.cantidad
+                puntosUsados += costoCanje * item.cantidad
             } else {
                 let precioBase = parseFloat(row.producto.precio)
                 if (item.varianteId && variantesMap.has(item.varianteId)) {
@@ -1815,10 +1848,12 @@ publicRoute.post('/takeaway/create', zValidator('json', createTakeawaySchema), a
                 return c.json({ message: 'Este producto sólo se puede canjear por puntos', success: false }, 400)
             }
             if (item.esCanjePuntos) {
-                if (!row.puntos || row.puntos.puntosNecesarios <= 0) {
+                // La variante elegida puede tener su propio costo (lib/puntos-variantes.ts).
+                const costoCanje = puntosCanjeVariante(row.puntos?.puntosNecesarios, item.varianteId ? variantesMap.get(item.varianteId) : null)
+                if (costoCanje <= 0) {
                     return c.json({ message: 'El producto no es canjeable por puntos', success: false }, 400)
                 }
-                puntosUsados += row.puntos.puntosNecesarios * item.cantidad
+                puntosUsados += costoCanje * item.cantidad
             } else {
                 let precioBase = parseFloat(row.producto.precio)
                 if (item.varianteId && variantesMap.has(item.varianteId)) {
