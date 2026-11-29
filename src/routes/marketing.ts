@@ -1113,6 +1113,13 @@ const camposCampanaSchema = z.object({
   puntosLimiteOtorgamientos: z.number().int().positive().nullable().optional(),
   puntosLimitePorCliente: z.number().int().min(1).max(50).optional(),
   limiteUsos: z.number().int().positive().nullable().optional(),
+  // Beneficio sobre todo el pedido (descuento o envío gratis): se guarda como un cupón
+  // GROWTH-* propio del link que la tienda aplica sola. null lo saca.
+  cuponLink: z.object({
+    tipo: z.enum(['porcentaje', 'monto_fijo', 'envio_gratis']),
+    valor: z.number().min(0).max(99999999),
+    montoMinimo: z.number().min(0).max(99999999).optional(),
+  }).nullable().optional(),
   diaSemana: z.number().int().min(0).max(6).nullable().optional(),
   fechaInicio: fechaOpcionalSchema,
   fechaFin: fechaOpcionalSchema,
@@ -1135,6 +1142,12 @@ const camposCampanaSchema = z.object({
   }
   if (valor.fechaInicio && valor.fechaFin && valor.fechaFin <= valor.fechaInicio) {
     ctx.addIssue({ code: 'custom', path: ['fechaFin'], message: 'La fecha de fin debe ser posterior al inicio' })
+  }
+  if (valor.cuponLink && valor.cuponLink.tipo !== 'envio_gratis' && valor.cuponLink.valor <= 0) {
+    ctx.addIssue({ code: 'custom', path: ['cuponLink', 'valor'], message: 'Indicá el valor del descuento' })
+  }
+  if (valor.cuponLink?.tipo === 'porcentaje' && valor.cuponLink.valor > 100) {
+    ctx.addIssue({ code: 'custom', path: ['cuponLink', 'valor'], message: 'El descuento no puede superar el 100%' })
   }
   if (valor.beneficioTipo === 'puntos') {
     if (!valor.puntosBeneficio || valor.puntosBeneficio <= 0) {
@@ -1166,6 +1179,32 @@ export interface RepositorioCampanasMarketing {
   desactivar(restauranteId: number, id: number): Promise<unknown>
   tieneAtribucion(restauranteId: number, id: number): Promise<boolean>
   borrar(restauranteId: number, id: number): Promise<void>
+  /** Crea o actualiza el cupón propio del link y devuelve su id. */
+  guardarCuponLink?(restauranteId: number, cuponPrevioId: number | null, input: CuponLinkInput & { slug: string; limiteUsos: number | null; fechaInicio: Date | null; fechaFin: Date | null }): Promise<number>
+}
+
+type CuponLinkInput = NonNullable<z.infer<typeof camposCampanaSchema>['cuponLink']>
+
+/** Traduce `cuponLink` a `codigoDescuentoId`, creando o reutilizando el cupón GROWTH-* del link. */
+async function resolverCuponLink(
+  repositorio: RepositorioCampanasMarketing,
+  restauranteId: number,
+  input: Partial<CampanaInput>,
+  previo?: any,
+): Promise<Partial<CampanaInput>> {
+  const { cuponLink, ...resto } = input
+  if (cuponLink === undefined) return resto
+  if (cuponLink === null || resto.beneficioTipo === 'puntos') return { ...resto, codigoDescuentoId: null }
+  if (!repositorio.guardarCuponLink) return resto
+  const codigoDescuentoId = await repositorio.guardarCuponLink(restauranteId, previo?.cuponLinkPropioId ?? null, {
+    ...cuponLink,
+    slug: String((input as any).slug ?? previo?.slug ?? 'link'),
+    limiteUsos: resto.limiteUsos ?? null,
+    fechaInicio: (resto.fechaInicio as Date | null | undefined) ?? previo?.fechaInicio ?? null,
+    fechaFin: (resto.fechaFin as Date | null | undefined) ?? previo?.fechaFin ?? null,
+  })
+  // El cupo vive en el cupón: la campaña no corta el link al agotarse.
+  return { ...resto, codigoDescuentoId, limiteUsos: null }
 }
 
 function valoresCampana(input: Partial<CampanaInput>) {
@@ -1209,17 +1248,58 @@ function valoresCampana(input: Partial<CampanaInput>) {
 
 function crearRepositorioCampanasDrizzle(): RepositorioCampanasMarketing {
   const db = drizzle(pool)
+  // Suma a cada campaña el cupón vinculado (tipo, valor y mínimo) para que el panel lo muestre
+  // y lo edite; `cuponLinkPropioId` marca el cupón GROWTH-L* que el link creó y puede reescribir.
+  const conCupon = async <T extends { codigoDescuentoId: number | null }>(restauranteId: number, campanas: T[]) => {
+    const ids = [...new Set(campanas.map((c) => c.codigoDescuentoId).filter((id): id is number => id != null))]
+    if (!ids.length) return campanas.map((c) => ({ ...c, cuponLink: null, cuponLinkPropioId: null }))
+    const cupones = await db.select().from(CodigoDescuentoTable).where(and(
+      eq(CodigoDescuentoTable.restauranteId, restauranteId), inArray(CodigoDescuentoTable.id, ids),
+    ))
+    return campanas.map((c) => {
+      const cupon = cupones.find((x) => x.id === c.codigoDescuentoId)
+      return {
+        ...c,
+        cuponLink: cupon ? { tipo: cupon.tipo, valor: Number(cupon.valor), montoMinimo: Number(cupon.montoMinimo ?? 0), codigo: cupon.codigo, limiteUsos: cupon.limiteUsos, usosActuales: cupon.usosActuales } : null,
+        cuponLinkPropioId: cupon?.codigo.startsWith('GROWTH-L') ? cupon.id : null,
+      }
+    })
+  }
   const buscar = async (restauranteId: number, id: number) => {
     const [campana] = await db.select().from(MarketingCampanaTable).where(and(
       eq(MarketingCampanaTable.restauranteId, restauranteId), eq(MarketingCampanaTable.id, id),
     )).limit(1)
-    return campana ?? null
+    return campana ? (await conCupon(restauranteId, [campana]))[0] : null
   }
   return {
     listar: async (restauranteId) => {
       await asegurarCampanasMaestras(db, restauranteId)
-      return db.select().from(MarketingCampanaTable)
-        .where(eq(MarketingCampanaTable.restauranteId, restauranteId)).orderBy(MarketingCampanaTable.createdAt)
+      return conCupon(restauranteId, await db.select().from(MarketingCampanaTable)
+        .where(eq(MarketingCampanaTable.restauranteId, restauranteId)).orderBy(MarketingCampanaTable.createdAt))
+    },
+    async guardarCuponLink(restauranteId, cuponPrevioId, input) {
+      // Prefijo GROWTH-: la tienda y el checkout lo aceptan aunque el local no tenga el módulo de cupones.
+      const valores = {
+        tipo: input.tipo,
+        valor: input.tipo === 'envio_gratis' ? '0.00' : input.valor.toFixed(2),
+        montoMinimo: (input.montoMinimo ?? 0).toFixed(2),
+        limiteUsos: input.limiteUsos,
+        fechaInicio: input.fechaInicio,
+        fechaFin: input.fechaFin,
+        activo: true,
+      }
+      if (cuponPrevioId != null) {
+        await db.update(CodigoDescuentoTable).set(valores).where(and(
+          eq(CodigoDescuentoTable.restauranteId, restauranteId), eq(CodigoDescuentoTable.id, cuponPrevioId),
+        ))
+        return cuponPrevioId
+      }
+      const base = `GROWTH-L${input.slug.toUpperCase().replace(/[^A-Z0-9]+/g, '').slice(0, 30)}`
+      const codigo = `${base}-${Math.random().toString(36).slice(2, 6).toUpperCase()}`
+      const resultado = await db.insert(CodigoDescuentoTable).values({
+        restauranteId, codigo, usosActuales: 0, generadoAutomaticamente: true, ...valores,
+      })
+      return Number(resultado[0].insertId)
     },
     buscar,
     async slugExiste(restauranteId, slug) {
@@ -1350,7 +1430,8 @@ export function crearMarketingCampanasRoute(
     if (error) return c.json({ success: false, message: error }, 400)
     const ajuste = await ajustarPuntosCampana(restauranteId, input)
     if (!ajuste.ok) return c.json({ success: false, message: ajuste.message }, 400)
-    return c.json({ success: true, data: await repositorio.crear(restauranteId, ajuste.input as CampanaCreadaInput) }, 201)
+    const conCupon = await resolverCuponLink(repositorio, restauranteId, ajuste.input)
+    return c.json({ success: true, data: await repositorio.crear(restauranteId, conCupon as CampanaCreadaInput) }, 201)
   })
   route.get('/campanas/:id', ...middlewares, zValidator('param', idParamSchema), async (c) => {
     const campana = await repositorio.buscar((c as any).user.id, c.req.valid('param').id)
@@ -1364,7 +1445,8 @@ export function crearMarketingCampanasRoute(
     if (error) return c.json({ success: false, message: error }, 400)
     const ajuste = await ajustarPuntosCampana(restauranteId, input, previo)
     if (!ajuste.ok) return c.json({ success: false, message: ajuste.message }, 400)
-    return c.json({ success: true, data: await repositorio.actualizar(restauranteId, id, ajuste.input) })
+    const conCupon = await resolverCuponLink(repositorio, restauranteId, ajuste.input, previo)
+    return c.json({ success: true, data: await repositorio.actualizar(restauranteId, id, conCupon) })
   })
   route.post('/campanas/:id/desactivar', ...middlewares, zValidator('param', idParamSchema), async (c) => {
     const campana = await repositorio.buscar((c as any).user.id, c.req.valid('param').id)
