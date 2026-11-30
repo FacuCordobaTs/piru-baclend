@@ -54,6 +54,7 @@ import { whatsappVinculadoRoute } from './routes/whatsapp-vinculado';
 import { demoPanelRoute } from './routes/demo-panel';
 import { datosEjemploRoute } from './routes/datos-ejemplo';
 import { prospeccionRoute } from './routes/prospeccion';
+import { operadorRoute } from './routes/operador';
 import { demoSigueAbierta } from './lib/demo-panel';
 import { puedeSocketAdmin } from './lib/sesiones-app';
 import { claimRoute } from './routes/claim';
@@ -289,6 +290,7 @@ app.basePath('/api')
   .route('/demo-panel', demoPanelRoute)
   .route('/datos-ejemplo', datosEjemploRoute)
   .route('/prospeccion', prospeccionRoute)
+  .route('/operador', operadorRoute)
 // IMPORTANT: Admin WebSocket endpoint MUST come BEFORE /ws/:qrToken
 // because :qrToken would match "admin" as a token
 app.get(

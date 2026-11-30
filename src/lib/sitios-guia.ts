@@ -184,7 +184,9 @@ Los datos y las reglas (precios, descuentos, horarios, disponibilidad) vienen de
 - \`useCampana()\` → la campaña cuando se entra por un link de promo (\`/c/:slug\`), o \`null\`.
 - \`useNavegacionCarta(secciones.length)\` → categoría activa y \`ir(i)\` para un índice de categorías.
 - \`usePedidoGrupal()\` → \`{ disponible, abrir() }\`: "pedir entre varios". \`abrir()\` lleva al armado del pedido en grupo de Piru (el link para compartir); en la vista previa no navega.
-- \`formatPesos(n)\` → "$2.000". \`PiruCanjes\` → bloque opcional de canjes de puntos.
+- \`usePuntos()\` → el club de puntos: \`{ habilitado, reglas, saldo, disponibles, enPedido, consultando, identificar(), olvidar() }\`. \`saldo\` es \`null\` hasta que el cliente se identifica: \`identificar()\` abre la hoja "Mis puntos" de Piru, donde pone su celular (el celular nunca llega al sitio). Mostrá "Ver mis puntos" o "Tenés N pts" con eso.
+- **Canjear con puntos, sin salir de la página.** \`producto.canjeable\` dice si se canjea y \`producto.puntosCanje(varianteId?)\` cuánto cuesta (cada variante puede tener su costo; sin variante, el más barato). \`producto.canjear()\` abre la hoja de Piru en modo canje. Si dibujás tu propio detalle, sumalo con \`useCarrito().add({ productoId, varianteId, ingredientesExcluidos, nota, canje: true })\` (sin extras pagos): sin identificarse devuelve \`reason: "identificar"\` y Piru pide el celular y suma el canje solo; si no alcanzan, \`reason: "sin-puntos"\`. En el carrito la línea viene con \`canje: true\` y \`puntos\` (mostrá "N pts" en vez de $0) y \`carrito.puntos\` suma los canjes. El checkout valida el saldo y el backend lo vuelve a validar. Nunca mandes a otra página para canjear.
+- \`formatPesos(n)\` → "$2.000". \`PiruCanjes\` → bloque opcional con los productos sólo de canje, que se suman con un toque.
 
 Referencia completa (TypeScript):
 
@@ -254,6 +256,7 @@ Reglas que hay que respetar al tocarlo:
 
 - Los precios, el descuento y la disponibilidad salen del \`Producto\` del SDK; nunca los recalcules ni los inventes.
 - El alta va por \`useCarrito().add({ productoId, cantidad, varianteId, varianteSecundariaId, agregados, ingredientesExcluidos, nota })\`. Con variantes obligatorias sin elegir devuelve \`{ ok: false, reason: "requires-options" }\`.
+- Si el producto es \`canjeable\`, el detalle puede ofrecer "Canjear con puntos": mismo \`add\` con \`canje: true\`, sin extras, mostrando \`producto.puntosCanje(varianteId)\` en vez del precio.
 - El checkout, el envío, los cupones y los puntos siguen siendo de Piru: no hay total final ni medios de pago en el detalle.
 - Si el local está pausado o el producto no está disponible, el botón no agrega.
 - Accesibilidad: rol de diálogo, cierre con Escape y con el fondo, foco adentro, y \`prefers-reduced-motion\` sin animaciones.

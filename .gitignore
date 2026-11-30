@@ -2,3 +2,5 @@
 node_modules/
 .env
 private-key.pem
+# Sitios bajados con scripts/paginas.ts
+sitios-operador/
