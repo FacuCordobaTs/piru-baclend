@@ -28,8 +28,10 @@ import {
   LINEA_PRINCIPAL,
   lineaDeSucursal,
   llamarServicio,
+  numeroDelLocal,
   secretoValido,
   servicioConfigurado,
+  sucursalQueAbsorbe,
   telefonoDelCliente,
   vinculadoAplica,
   type EstadoSesion,
@@ -63,15 +65,34 @@ const eventoSchema = z.discriminatedUnion('tipo', [
 
 const cuerpoLineaSchema = z.object({ sucursalId: z.number().int().min(0).optional().nullable() }).optional().nullable()
 
-async function lineaDelPedido(restauranteId: number, sucursalId: number | null): Promise<number> {
-  if (sucursalId == null) return LINEA_PRINCIPAL
-  const [s] = await db.select({
+/** Número del local y sus sucursales, para saber a qué línea llega cada pedido. */
+async function cargarLineasBase(restauranteId: number) {
+  const [local] = await db.select({
+    nombre: RestauranteTable.nombre,
+    comprobantesWhatsapp: RestauranteTable.comprobantesWhatsapp,
+    telefono: RestauranteTable.telefono,
+  }).from(RestauranteTable).where(eq(RestauranteTable.id, restauranteId)).limit(1)
+  const sucursales = await db.select({
     id: SucursalTable.id,
+    nombre: SucursalTable.nombre,
     activo: SucursalTable.activo,
+    soloPos: SucursalTable.soloPos,
     whatsappEnabled: SucursalTable.whatsappEnabled,
     whatsappNumber: SucursalTable.whatsappNumber,
-  }).from(SucursalTable).where(and(eq(SucursalTable.id, sucursalId), eq(SucursalTable.restauranteId, restauranteId))).limit(1)
-  return lineaDeSucursal(s ?? null)
+  }).from(SucursalTable).where(eq(SucursalTable.restauranteId, restauranteId))
+  const publicas = sucursales.filter((s) => s.activo && !s.soloPos)
+  const numeroLocal = numeroDelLocal(local)
+  return { local, sucursales, publicas, numeroLocal, absorbe: sucursalQueAbsorbe(numeroLocal, publicas) }
+}
+
+/**
+ * Las líneas que pueden confirmar un pedido: la de su sucursal o la del local. Si el número del
+ * local es el mismo WhatsApp que el de una sucursal, también esa (ahí está vinculado).
+ */
+async function lineasDelPedido(restauranteId: number, sucursalId: number | null): Promise<number[]> {
+  const base = await cargarLineasBase(restauranteId)
+  const linea = sucursalId == null ? LINEA_PRINCIPAL : lineaDeSucursal(base.sucursales.find((s) => s.id === sucursalId) ?? null)
+  return linea === LINEA_PRINCIPAL && base.absorbe != null ? [LINEA_PRINCIPAL, base.absorbe] : [linea]
 }
 
 export const whatsappVinculadoRoute = new Hono()
@@ -97,7 +118,7 @@ whatsappVinculadoRoute.post('/evento', async (c) => {
   const decision = decidirConfirmacion(pedido ?? null, evento.telefono, Date.now())
   if (decision === 'ignorar') return c.json({ success: true, ignorado: true })
   // Sólo confirma la línea a la que la tienda mandó ese pedido (la de su sucursal o la del local).
-  if ((await lineaDelPedido(evento.restauranteId, pedido.sucursalId ?? null)) !== evento.sucursalId) {
+  if (!(await lineasDelPedido(evento.restauranteId, pedido.sucursalId ?? null)).includes(evento.sucursalId)) {
     return c.json({ success: true, ignorado: true })
   }
 
@@ -134,32 +155,30 @@ whatsappVinculadoRoute.use('/', authMiddleware)
 whatsappVinculadoRoute.use('/vincular', authMiddleware)
 whatsappVinculadoRoute.use('/desvincular', authMiddleware)
 
-/** Las líneas que se pueden vincular: la principal y cada sucursal pública con WhatsApp propio. */
+/**
+ * Las líneas que se pueden vincular: la principal y cada sucursal pública con WhatsApp propio. Si el
+ * número del local es el de una sucursal, es un solo WhatsApp: no se muestra la principal y la
+ * tarjeta de esa sucursal suma las sucursales que mandan sus pedidos al número del local.
+ */
 async function lineasDelLocal(restauranteId: number) {
-  const [local] = await db.select({
-    nombre: RestauranteTable.nombre,
-    comprobantesWhatsapp: RestauranteTable.comprobantesWhatsapp,
-    telefono: RestauranteTable.telefono,
-  }).from(RestauranteTable).where(eq(RestauranteTable.id, restauranteId)).limit(1)
-  const sucursales = await db.select({
-    id: SucursalTable.id,
-    nombre: SucursalTable.nombre,
-    activo: SucursalTable.activo,
-    soloPos: SucursalTable.soloPos,
-    whatsappEnabled: SucursalTable.whatsappEnabled,
-    whatsappNumber: SucursalTable.whatsappNumber,
-  }).from(SucursalTable).where(eq(SucursalTable.restauranteId, restauranteId))
-  const publicas = sucursales.filter((s) => s.activo && !s.soloPos)
+  const { local, publicas, numeroLocal, absorbe } = await cargarLineasBase(restauranteId)
   const propias = publicas.filter((s) => lineaDeSucursal(s) === s.id)
+  const alLocal = publicas.filter((s) => lineaDeSucursal(s) === LINEA_PRINCIPAL).map((s) => s.nombre)
+  const principal = absorbe != null ? [] : [{
+    sucursalId: LINEA_PRINCIPAL,
+    nombre: propias.length > 0 ? (local?.nombre ?? 'Local') : 'WhatsApp del local',
+    // El mismo número al que la tienda manda los pedidos sin sucursal propia (checkoutWhatsapp.ts).
+    numero: numeroLocal,
+    sucursales: alLocal,
+  }]
   return [
-    {
-      sucursalId: LINEA_PRINCIPAL,
-      nombre: propias.length > 0 ? (local?.nombre ?? 'Local') : 'WhatsApp del local',
-      // El mismo número al que la tienda manda los pedidos sin sucursal propia (checkoutWhatsapp.ts).
-      numero: local?.comprobantesWhatsapp?.trim() || local?.telefono?.trim() || null,
-      sucursales: publicas.filter((s) => lineaDeSucursal(s) === LINEA_PRINCIPAL).map((s) => s.nombre),
-    },
-    ...propias.map((s) => ({ sucursalId: s.id, nombre: s.nombre, numero: s.whatsappNumber, sucursales: [s.nombre] })),
+    ...principal,
+    ...propias.map((s) => ({
+      sucursalId: s.id,
+      nombre: s.nombre,
+      numero: s.whatsappNumber,
+      sucursales: s.id === absorbe ? [s.nombre, ...alLocal] : [s.nombre],
+    })),
   ]
 }
 
@@ -186,7 +205,11 @@ async function respuestaEstado(restauranteId: number, cambio?: { linea: number; 
   // o se desactivó) se sigue mostrando para poder desvincularla.
   const huerfanas = filas
     .filter((f) => f.conectado && !definidas.some((d) => d.sucursalId === Number(f.sucursalId)))
-    .map((f) => ({ sucursalId: Number(f.sucursalId), nombre: 'Sucursal sin WhatsApp propio', numero: f.telefono, sucursales: [] as string[], huerfana: true }))
+    .map((f) => ({
+      sucursalId: Number(f.sucursalId),
+      // La principal queda huérfana cuando su número pasó a ser el de una sucursal (ya se vincula ahí).
+      nombre: Number(f.sucursalId) === LINEA_PRINCIPAL ? 'WhatsApp del local (ya va con su sucursal)' : 'Sucursal sin WhatsApp propio',
+      numero: f.telefono, sucursales: [] as string[], huerfana: true }))
   const lineas = await Promise.all([...definidas.map((d) => ({ ...d, huerfana: false })), ...huerfanas].map(async (d) => ({
     ...d,
     ...(await estadoLinea(restauranteId, d.sucursalId, porLinea.get(d.sucursalId), cambio?.linea === d.sucursalId ? cambio.sesion : undefined)),

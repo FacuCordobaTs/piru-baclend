@@ -18,6 +18,7 @@ import { timingSafeEqual } from 'node:crypto'
 import { and, eq, sql } from 'drizzle-orm'
 import { cliente as ClienteTable, whatsappVinculado as VinculadoTable } from '../db/schema'
 import { MODULE_KEYS, tieneModuloActivo } from './modulos'
+import { SILENCIO_DESDE_HORA } from './proteccion-base'
 
 /** 0 = la línea principal del local; N = la sucursal N con WhatsApp propio. */
 export const LINEA_PRINCIPAL = 0
@@ -46,8 +47,10 @@ export function lineaDeSucursal(sucursal: SucursalLinea | null | undefined): num
  * es lo que dispara los bloqueos: 30 por día, espaciados, es un ritmo de persona.
  */
 export const LIMITE_DIARIO_VINCULADO = 30
-/** Pausa entre dos envíos automáticos (al azar en este rango). */
-export const PAUSA_ENVIO_MS: [number, number] = [45_000, 120_000]
+/** Pausa mínima entre dos envíos automáticos, aunque quede poco día. */
+export const PAUSA_MINIMA_MS = 45_000
+/** El último envío del día queda al menos este margen antes del horario de silencio. */
+export const MARGEN_FIN_DIA_MS = 15 * 60_000
 /** Un "Pedido #N" que llega después de esto ya no confirma ese pedido. */
 export const VENTANA_CONFIRMACION_MS = 12 * 60 * 60 * 1000
 
@@ -128,11 +131,33 @@ export async function guardarEstado(db: any, restauranteId: number, linea: numbe
  * puede ir un pedido lo están (la principal y la de cada sucursal): es lo que leen las tiendas que
  * todavía no miran la sucursal elegida, que así nunca dejan de pedir el celular de más.
  */
-export function pedidosPorVinculado(lineas: Map<number, unknown>, sucursales: SucursalLinea[]) {
+export function pedidosPorVinculado(lineas: Map<number, string | null>, sucursales: SucursalLinea[], numeroLocal?: string | null) {
+  // El número del local puede ser el mismo WhatsApp que el de una sucursal (`sucursalQueAbsorbe`):
+  // entonces la línea principal está vinculada si ese número lo está, aunque sea como la sucursal.
+  const principal = lineas.has(LINEA_PRINCIPAL) || [...lineas.values()].some((t) => mismaLinea(t, numeroLocal))
   const porSucursal: Record<number, boolean> = {}
-  for (const s of sucursales) porSucursal[s.id] = lineas.has(lineaDeSucursal(s))
-  const local = lineas.has(LINEA_PRINCIPAL) && sucursales.every((s) => porSucursal[s.id])
+  for (const s of sucursales) {
+    const linea = lineaDeSucursal(s)
+    porSucursal[s.id] = linea === LINEA_PRINCIPAL ? principal : lineas.has(linea)
+  }
+  const local = principal && sucursales.every((s) => porSucursal[s.id])
   return { local, porSucursal }
+}
+
+/** El número al que la tienda manda los pedidos sin sucursal propia (checkoutWhatsapp.ts). */
+export function numeroDelLocal(local: { comprobantesWhatsapp?: string | null; telefono?: string | null } | null | undefined): string | null {
+  return local?.comprobantesWhatsapp?.trim() || local?.telefono?.trim() || null
+}
+
+/**
+ * La sucursal con WhatsApp propio cuyo número es el mismo que el del local, si hay. Es un solo
+ * WhatsApp: se vincula una vez, como esa sucursal, y esa línea recibe también los pedidos que la
+ * tienda manda al número del local. Ajustes no muestra la línea principal aparte.
+ */
+export function sucursalQueAbsorbe(numeroLocal: string | null | undefined, sucursales: SucursalLinea[]): number | null {
+  if (!numeroLocal) return null
+  const s = sucursales.find((x) => lineaDeSucursal(x) === x.id && mismaLinea(x.whatsappNumber, numeroLocal))
+  return s?.id ?? null
 }
 
 /** La línea vinculada cuyo número es `numero` (una tanda sale sólo desde su propio número). */
@@ -187,6 +212,24 @@ export async function telefonoDelCliente(db: any, restauranteId: number, telefon
     sql`RIGHT(${ClienteTable.telefonoNormalizado}, 10) = ${d.slice(-10)}`,
   )).limit(1)
   return existente?.telefono?.trim() || d
+}
+
+/**
+ * Cuánto esperar antes del próximo envío automático de una línea. Reparte lo que queda del tope de
+ * hoy en lo que queda del día permitido (hasta el silencio menos un margen), medido desde el último
+ * envío, con ±30 % al azar para que no tenga ritmo de máquina (sin pasarse del fin del día). Sin envíos hoy, sale ya. Con el tope
+ * entero disponible a las 9, queda ~25 min entre mensajes; si el dueño lo pide tarde, se achica.
+ */
+export function esperaProximoEnvio(p: { ahora: number; ultimoEnvio: Date | null; enviadosHoy: number; azar?: number }): number {
+  if (!p.ultimoEnvio) return 0
+  const restantes = Math.max(1, LIMITE_DIARIO_VINCULADO - p.enviadosHoy)
+  const ultimo = p.ultimoEnvio.getTime()
+  const fin = inicioDelDiaAr(p.ahora).getTime() + SILENCIO_DESDE_HORA * 60 * 60 * 1000 - MARGEN_FIN_DIA_MS
+  const intervalo = Math.max(PAUSA_MINIMA_MS, (fin - ultimo) / restantes)
+  const factor = 0.7 + 0.6 * (p.azar ?? Math.random())
+  // El azar nunca empuja un envío más allá del fin del día (salvo la pausa mínima).
+  const objetivo = Math.min(ultimo + intervalo * factor, Math.max(fin, ultimo + PAUSA_MINIMA_MS))
+  return Math.max(0, Math.round(Math.max(objetivo, ultimo + PAUSA_MINIMA_MS) - p.ahora))
 }
 
 /** Inicio del día de hoy en Argentina (UTC-3), para contar el tope diario. */

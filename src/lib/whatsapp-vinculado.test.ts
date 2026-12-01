@@ -1,6 +1,6 @@
 import { describe, expect, test } from 'bun:test'
 import {
-  decidirConfirmacion, inicioDelDiaAr, lineaDelNumero, lineaDeSucursal, mismaLinea, pedidosPorVinculado, VENTANA_CONFIRMACION_MS,
+  decidirConfirmacion, esperaProximoEnvio, inicioDelDiaAr, LIMITE_DIARIO_VINCULADO, PAUSA_MINIMA_MS, lineaDelNumero, lineaDeSucursal, mismaLinea, numeroDelLocal, pedidosPorVinculado, sucursalQueAbsorbe, VENTANA_CONFIRMACION_MS,
 } from './whatsapp-vinculado'
 
 const ahora = Date.parse('2026-11-25T20:00:00Z')
@@ -66,5 +66,64 @@ describe('líneas por sucursal', () => {
     expect(lineaDelNumero(lineas, '1199999999')).toBe(null)
     expect(lineaDelNumero(lineas, null)).toBe(0)
     expect(lineaDelNumero(new Map([[4, '5491144444444']]), null)).toBe(null)
+  })
+})
+
+describe('esperaProximoEnvio', () => {
+  // 2026-11-25 en Argentina: 9:00 = 12:00Z, 21:45 (fin con margen) = 00:45Z del 26.
+  const ar = (hhmm: string) => Date.parse(`2026-11-25T${hhmm}:00-03:00`)
+  const MIN = 60_000
+
+  test('sin envíos hoy sale ya', () => {
+    expect(esperaProximoEnvio({ ahora: ar('09:05'), ultimoEnvio: null, enviadosHoy: 0 })).toBe(0)
+  })
+  test('con el tope casi entero a la mañana, reparte en el día (~25 min)', () => {
+    const espera = esperaProximoEnvio({ ahora: ar('09:00'), ultimoEnvio: new Date(ar('09:00')), enviadosHoy: 1, azar: 0.5 })
+    expect(espera).toBe(Math.round((12.75 * 60 * MIN) / (LIMITE_DIARIO_VINCULADO - 1)))
+    expect(espera).toBeGreaterThan(20 * MIN)
+  })
+  test('los 30 entran antes del silencio aun con el azar al máximo', () => {
+    let ultimo = ar('09:00')
+    for (let enviados = 1; enviados < LIMITE_DIARIO_VINCULADO; enviados++) {
+      ultimo += esperaProximoEnvio({ ahora: ultimo, ultimoEnvio: new Date(ultimo), enviadosHoy: enviados, azar: 1 })
+    }
+    expect(ultimo).toBeLessThan(ar('21:46'))
+  })
+  test('pedido tarde, achica el intervalo pero respeta la pausa mínima', () => {
+    expect(esperaProximoEnvio({ ahora: ar('21:40'), ultimoEnvio: new Date(ar('21:40')), enviadosHoy: 1, azar: 0 })).toBe(PAUSA_MINIMA_MS)
+    const tarde = esperaProximoEnvio({ ahora: ar('20:00'), ultimoEnvio: new Date(ar('20:00')), enviadosHoy: 1, azar: 0.5 })
+    expect(tarde).toBeLessThan(5 * MIN)
+  })
+  test('descuenta el tiempo que ya pasó desde el último envío', () => {
+    const base = { ultimoEnvio: new Date(ar('09:00')), enviadosHoy: 1, azar: 0.5 }
+    const recien = esperaProximoEnvio({ ...base, ahora: ar('09:00') })
+    expect(esperaProximoEnvio({ ...base, ahora: ar('09:10') })).toBe(recien - 10 * MIN)
+    expect(esperaProximoEnvio({ ...base, ahora: ar('12:00') })).toBe(0)
+  })
+})
+
+describe('número del local igual al de una sucursal (Che Milanesa)', () => {
+  const suc = (id: number, whatsappNumber: string | null) => ({ id, activo: true, whatsappEnabled: true, whatsappNumber })
+  const sucursales = [suc(1, '543425246254'), suc(2, '543425261437'), suc(3, null)]
+  const numeroLocal = numeroDelLocal({ comprobantesWhatsapp: null, telefono: '3425246254' })
+
+  test('la sucursal con el mismo número absorbe la línea principal', () => {
+    expect(sucursalQueAbsorbe(numeroLocal, sucursales)).toBe(1)
+    expect(sucursalQueAbsorbe('3410000000', sucursales)).toBe(null)
+    expect(sucursalQueAbsorbe(null, sucursales)).toBe(null)
+    // Una sucursal sin WhatsApp propio no es una línea aparte: no absorbe nada.
+    expect(sucursalQueAbsorbe('3425246254', [{ ...suc(1, '543425246254'), whatsappEnabled: false }])).toBe(null)
+  })
+  test('comprobantesWhatsapp manda sobre el teléfono, como en el checkout', () => {
+    expect(numeroDelLocal({ comprobantesWhatsapp: ' 3411111111 ', telefono: '3422222222' })).toBe('3411111111')
+    expect(numeroDelLocal(null)).toBe(null)
+  })
+  test('vinculado como sucursal, cuenta también para los pedidos que van al número del local', () => {
+    const lineas = new Map<number, string | null>([[1, '5493425246254'], [2, '5493425261437']])
+    expect(pedidosPorVinculado(lineas, sucursales, numeroLocal)).toEqual({ local: true, porSucursal: { 1: true, 2: true, 3: true } })
+    // Sin pasar el número del local, como antes: la principal no está vinculada.
+    expect(pedidosPorVinculado(lineas, sucursales).porSucursal[3]).toBe(false)
+    const soloOtra = new Map<number, string | null>([[2, '5493425261437']])
+    expect(pedidosPorVinculado(soloOtra, sucursales, numeroLocal)).toEqual({ local: false, porSucursal: { 1: false, 2: true, 3: false } })
   })
 })

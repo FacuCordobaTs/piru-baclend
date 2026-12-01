@@ -52,7 +52,7 @@ import { cargarPoliticaIncentivosPuntos } from '../lib/puntos-beneficios-pedido'
 import { anclajePublico, generarTokenMarketing, hashTokenMarketing, urlEnlaceReceta, urlMicroCampana } from '../lib/marketing-enlaces'
 import { cifrarGrowthPayload } from '../lib/marketing-crypto'
 import { telefonoWaMe, urlWaMe } from '../lib/zonas-especiales'
-import { chequearProteccionMarketing, VENTANA_TOPE_DIAS } from '../lib/proteccion-base'
+import { chequearProteccionMarketing, enHorarioSilencio, VENTANA_TOPE_DIAS } from '../lib/proteccion-base'
 import {
   compensarReservaCreditoMarketing,
   confirmarReservaCreditoMarketing,
@@ -75,7 +75,7 @@ import {
   lineaDelNumero,
   lineasConectadas,
   llamarServicio,
-  PAUSA_ENVIO_MS,
+  esperaProximoEnvio,
   vinculadoActivo,
 } from '../lib/whatsapp-vinculado'
 import { asegurarCampanasMaestras } from './marketing'
@@ -834,22 +834,23 @@ async function leerTanda(db: Db, restauranteId: number, tandaId: number) {
 // ─── Envío automático por el WhatsApp vinculado (wa-vinculado) ──────────────────────────────────
 //
 // Sólo para tandas manuales de locales sin avisos automáticos y con el WhatsApp vinculado. El dueño
-// lo pide una vez; los mensajes salen de a uno, con pausas, y como mucho LIMITE_DIARIO_VINCULADO por
-// día y por línea (cada número vinculado tiene su propio tope). Lo que no entra hoy sale mañana
+// lo pide una vez; los mensajes salen de a uno, repartidos en el día (esperaProximoEnvio), y como mucho
+// LIMITE_DIARIO_VINCULADO por día y por línea (cada número vinculado tiene su propio tope). La espera
+// se calcula desde el último envío guardado, así que un reinicio no la acorta. Lo que no entra hoy sale mañana
 // (tick en index.ts). Cada línea manda en paralelo con las demás; dentro de una, de a uno.
 
-async function enviadosHoyVinculado(db: Db, restauranteId: number, linea: number) {
+async function envioVinculadoDeHoy(db: Db, restauranteId: number, linea: number) {
   // Los mensajes de antes de las líneas por sucursal no guardan la línea: eran de la principal.
   const deLaLinea = linea === LINEA_PRINCIPAL
     ? or(isNull(MensajeTable.vinculadoSucursalId), eq(MensajeTable.vinculadoSucursalId, LINEA_PRINCIPAL))
     : eq(MensajeTable.vinculadoSucursalId, linea)
-  const [fila] = await db.select({ n: sql<number>`COUNT(*)` }).from(MensajeTable).where(and(
+  const [fila] = await db.select({ n: sql<number>`COUNT(*)`, ultimo: sql<Date | null>`MAX(${MensajeTable.enviadoAt})`.mapWith(MensajeTable.enviadoAt) }).from(MensajeTable).where(and(
     eq(MensajeTable.restauranteId, restauranteId),
     eq(MensajeTable.canalEnvio, 'vinculado'),
     gte(MensajeTable.enviadoAt, inicioDelDiaAr()),
     deLaLinea,
   ))
-  return Number(fila?.n ?? 0)
+  return { enviadosHoy: Number(fila?.n ?? 0), ultimoEnvio: fila?.ultimo ?? null }
 }
 
 /** La tanda sólo puede salir sola desde la línea vinculada con su mismo número (nunca desde otra). */
@@ -864,7 +865,7 @@ async function estadoVinculadoTanda(db: Db, restauranteId: number, tanda: { nume
     linea,
     telefono: linea != null ? (lineas.get(linea) ?? null) : null,
     automatico: Boolean(tanda.envioVinculadoAt),
-    enviadosHoy: linea != null ? await enviadosHoyVinculado(db, restauranteId, linea) : 0,
+    enviadosHoy: linea != null ? (await envioVinculadoDeHoy(db, restauranteId, linea)).enviadosHoy : 0,
     limiteDiario: LIMITE_DIARIO_VINCULADO,
   }
 }
@@ -905,13 +906,23 @@ async function procesarLinea(db: Db, restauranteId: number, linea: number, tanda
         eq(MensajeTable.restauranteId, restauranteId), eq(MensajeTable.tandaId, tanda.id), eq(MensajeTable.estado, 'pendiente'),
       )).orderBy(MensajeTable.orden)
       for (const m of pendientes) {
+        // Se espera el turno de este mensaje (el tope repartido en el día) y se vuelve a chequear
+        // todo, porque mientras tanto pudo llegar el silencio, el tope o una pausa del dueño.
+        const azar = Math.random()
+        for (;;) {
+          // De noche no sale nada: los pendientes siguen así y el tick los retoma a partir de las 9.
+          if (enHorarioSilencio()) return
+          const hoy = await envioVinculadoDeHoy(db, restauranteId, linea)
+          if (hoy.enviadosHoy >= LIMITE_DIARIO_VINCULADO) return
+          const espera = esperaProximoEnvio({ ahora: Date.now(), ...hoy, azar })
+          if (espera <= 0) break
+          await esperar(espera)
+        }
         if (!(await vinculadoActivo(db, restauranteId, linea))) return
-        if (await enviadosHoyVinculado(db, restauranteId, linea) >= LIMITE_DIARIO_VINCULADO) return
         const [sigue] = await db.select({ at: TandaTable.envioVinculadoAt }).from(TandaTable).where(eq(TandaTable.id, tanda.id)).limit(1)
         if (!sigue?.at) break
         const resultado = await enviarUnoVinculado(db, restauranteId, linea, m)
         if (resultado === 'cortar') return
-        if (resultado === 'enviado') await esperar(PAUSA_ENVIO_MS[0] + Math.random() * (PAUSA_ENVIO_MS[1] - PAUSA_ENVIO_MS[0]))
       }
       const [{ n }] = await db.select({ n: sql<number>`COUNT(*)` }).from(MensajeTable).where(and(
         eq(MensajeTable.tandaId, tanda.id), eq(MensajeTable.estado, 'pendiente'),
@@ -951,6 +962,8 @@ async function enviarUnoVinculado(db: Db, restauranteId: number, linea: number, 
     optOut: Boolean(cliente?.optOut),
     toques: [...toquesTanda, ...toquesRecupero].filter((t) => t.createdAt).map((t) => ({ createdAt: new Date(t.createdAt!) })),
   })
+  // El horario de silencio no es motivo para descartar: el mensaje sigue pendiente para mañana.
+  if (proteccion.motivo === 'horario_silencio') return 'cortar'
   if (!proteccion.permitido) {
     await db.update(MensajeTable).set({ estado: 'descartado', errorEnvio: proteccion.mensaje?.slice(0, 255) ?? null })
       .where(and(eq(MensajeTable.restauranteId, restauranteId), eq(MensajeTable.id, m.id)))

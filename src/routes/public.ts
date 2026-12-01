@@ -1,5 +1,5 @@
 import { calcularBeneficioCupon } from '../lib/cupones'
-import { lineasConectadas, pedidosPorVinculado } from '../lib/whatsapp-vinculado'
+import { lineasConectadas, numeroDelLocal, pedidosPorVinculado } from '../lib/whatsapp-vinculado'
 import { sucursalPublica } from '../lib/sucursales-operacion'
 import { Hono, type Context } from 'hono'
 import { pool } from '../db'
@@ -262,7 +262,9 @@ async function todasLasLineasVinculadas(db: any, restauranteId: number): Promise
         whatsappEnabled: SucursalTable.whatsappEnabled,
         whatsappNumber: SucursalTable.whatsappNumber,
     }).from(SucursalTable).where(sucursalPublica(restauranteId))
-    return pedidosPorVinculado(lineas, sucursales).local
+    const [local] = await db.select({ comprobantesWhatsapp: RestauranteTable.comprobantesWhatsapp, telefono: RestauranteTable.telefono })
+        .from(RestauranteTable).where(eq(RestauranteTable.id, restauranteId)).limit(1)
+    return pedidosPorVinculado(lineas, sucursales, numeroDelLocal(local)).local
 }
 
 async function whatsappPropioDeSucursal(
@@ -467,6 +469,7 @@ const obtenerRestaurantePublico = async (c: Context) => {
         const vinculadoPedidos = pedidosPorVinculado(
             await lineasConectadas(db, restauranteId).catch(() => new Map<number, string | null>()),
             sucursalesRaw,
+            numeroDelLocal(restaurante[0]),
         )
         const sucursales = sucursalesRaw.map(({ activo: _a, whatsappEnabled: _e, whatsappNumber: _n, ...s }) => ({
             ...s,
