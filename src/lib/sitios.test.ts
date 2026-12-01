@@ -233,6 +233,8 @@ describe('slugs y orígenes de Páginas', () => {
       '/public/restaurante/bronx',
       '/api/public/restaurante/42/check-zona',
       '/api/public/restaurante/42/geocodificar',
+      '/api/public/restaurante/42/direcciones',
+      '/api/public/restaurante/42/direcciones/elegir',
       '/api/public/restaurante/42/cliente/3424',
       '/api/public/pedido/delivery/7/status',
       '/api/public/marketing/campanas/bronx/promo',

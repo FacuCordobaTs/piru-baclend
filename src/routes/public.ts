@@ -44,6 +44,7 @@ import { aplicarOfertaProducto, ofertaProductoEstaVigente, type OfertaProductoCa
 import { esDiaDeReparto, estadoVentanaZona, horarioValido, puedePedirZonaEspecial } from '../lib/zonas-especiales'
 import { crearLimitador } from '../lib/carrito-publico'
 import { geocodificarDireccion } from '../services/geocoding'
+import { elegirDireccion, sugerirDirecciones } from '../services/direcciones'
 
 function isDiscountActive(descuento: number | null, inicio: Date | null, fin: Date | null): boolean {
   if (!descuento || descuento === 0) return false
@@ -1226,7 +1227,9 @@ publicRoute.post('/delivery/create', zValidator('json', createDeliverySchema), a
             const zonasDelivery = await db.select().from(ZonaDeliveryTable)
                 .where(eq(ZonaDeliveryTable.restauranteId, restauranteId))
 
-            if (zonasDelivery.length > 0 && lat !== undefined && lng !== undefined) {
+            // Con dirección escrita (envío fijo) las zonas guardadas no cuentan: se cobra el costo fijo.
+            const usaZonas = !deliveryCheck?.direccionSoloTexto
+            if (usaZonas && zonasDelivery.length > 0 && lat !== undefined && lng !== undefined) {
                 // Hay zonas configuradas → validar que el punto caiga en alguna
                 const zonaMatch = findZoneForPoint({ lat, lng }, zonasDelivery)
 
@@ -2495,6 +2498,64 @@ publicRoute.post('/restaurante/:id/geocodificar', async (c) => {
     } catch (error) {
         console.error('Error geocodificando dirección:', error)
         return c.json({ success: false, message: 'No pudimos verificar la dirección.' }, 500)
+    }
+})
+
+/** Coordenadas del local para sesgar la búsqueda: sin esto "Espora 811" puede caer en otra provincia. */
+async function ubicacionDelLocal(restauranteId: number) {
+    const db = drizzle(pool)
+    const [local] = await db.select({ id: RestauranteTable.id, lat: RestauranteTable.direccionLat, lng: RestauranteTable.direccionLng })
+        .from(RestauranteTable).where(eq(RestauranteTable.id, restauranteId)).limit(1)
+    if (!local) return null
+    const lat = Number(local.lat)
+    const lng = Number(local.lng)
+    return { cerca: local.lat && local.lng && Number.isFinite(lat) && Number.isFinite(lng) ? { lat, lng } : null }
+}
+
+// Autocompletado de dirección del checkout de Páginas: el sitio no carga Google Maps, así que
+// pide las sugerencias acá mientras el cliente escribe y después elige una (como el widget de
+// Places de las tiendas propias). Ver `services/direcciones.ts`.
+const limitarSugerencias = crearLimitador(150, 60_000)
+const limitarEleccion = crearLimitador(40, 60_000)
+const ipDe = (c: { req: { header: (n: string) => string | undefined } }) =>
+    c.req.header('CF-Connecting-IP') ?? c.req.header('X-Forwarded-For')?.split(',')[0]?.trim() ?? 'local'
+
+publicRoute.get('/restaurante/:id/direcciones', async (c) => {
+    const restauranteId = parseInt(c.req.param('id'), 10)
+    if (isNaN(restauranteId)) return c.json({ success: false, message: 'Local inválido' }, 400)
+    if (!limitarSugerencias(ipDe(c))) return c.json({ success: false, message: 'Demasiadas búsquedas; probá en un minuto.' }, 429)
+    const texto = (c.req.query('q') ?? '').trim()
+    if (texto.length < 3) return c.json({ success: true, data: [] }, 200)
+    try {
+        const local = await ubicacionDelLocal(restauranteId)
+        if (!local) return c.json({ success: false, message: 'Local no encontrado' }, 404)
+        const resultado = await sugerirDirecciones(texto, local.cerca, c.req.query('sesion'))
+        if (!resultado.success) return c.json({ success: false, message: resultado.error }, 200)
+        return c.json({ success: true, data: resultado.data }, 200, { 'Cache-Control': 'no-store' })
+    } catch (error) {
+        console.error('Error sugiriendo direcciones:', error)
+        return c.json({ success: false, message: 'No pudimos buscar la dirección.' }, 500)
+    }
+})
+
+publicRoute.post('/restaurante/:id/direcciones/elegir', async (c) => {
+    const restauranteId = parseInt(c.req.param('id'), 10)
+    if (isNaN(restauranteId)) return c.json({ success: false, message: 'Local inválido' }, 400)
+    if (!limitarEleccion(ipDe(c))) return c.json({ success: false, message: 'Demasiadas búsquedas; probá en un minuto.' }, 429)
+    const body = (await c.req.json().catch(() => null)) as Record<string, unknown> | null
+    const id = typeof body?.id === 'string' ? body.id : ''
+    const sesion = typeof body?.sesion === 'string' ? body.sesion : null
+    const texto = typeof body?.texto === 'string' ? body.texto.trim().slice(0, 200) : ''
+    try {
+        const resultado = await elegirDireccion(id, sesion)
+        if (!resultado.success) return c.json({ success: false, message: resultado.error }, 200)
+        return c.json({
+            success: true,
+            data: { ...resultado.data, direccion: resultado.data.direccion || texto },
+        }, 200, { 'Cache-Control': 'no-store' })
+    } catch (error) {
+        console.error('Error ubicando dirección:', error)
+        return c.json({ success: false, message: 'No pudimos ubicar la dirección.' }, 500)
     }
 })
 

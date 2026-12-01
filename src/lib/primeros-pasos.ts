@@ -33,6 +33,8 @@ export interface DatosPasos {
   whatsapp: string | null
   horarios: number
   zonas: number
+  /** Envío fijo: la dirección se escribe y no hacen falta zonas. */
+  direccionSoloTexto?: boolean
   deliveryEnabled: boolean
   takeawayEnabled: boolean
   direccion: string | null
@@ -52,7 +54,8 @@ export function calcularPasos(d: DatosPasos): Paso[] {
     { id: 'horarios', hecho: d.horarios > 0, opcional: false },
     {
       id: 'entregas',
-      hecho: (d.deliveryEnabled && d.zonas > 0) || (d.takeawayEnabled && texto(d.direccion)),
+      // Delivery queda listo al elegir cómo se cobra: zonas dibujadas o un mismo precio para todos.
+      hecho: (d.deliveryEnabled && (d.zonas > 0 || d.direccionSoloTexto === true)) || (d.takeawayEnabled && texto(d.direccion)),
       opcional: false,
     },
     { id: 'pagos', hecho: d.mpConnected || texto(d.transferenciaAlias), opcional: false },
@@ -72,6 +75,7 @@ export async function leerDatosPasos(db: Db, restauranteId: number): Promise<Dat
       comprobantesWhatsapp: RestauranteTable.comprobantesWhatsapp,
       deliveryEnabled: RestauranteTable.deliveryEnabled,
       takeawayEnabled: RestauranteTable.takeawayEnabled,
+      direccionSoloTexto: RestauranteTable.direccionSoloTexto,
       direccion: RestauranteTable.direccion,
       mpConnected: RestauranteTable.mpConnected,
       transferenciaAlias: RestauranteTable.transferenciaAlias,
@@ -97,6 +101,7 @@ export async function leerDatosPasos(db: Db, restauranteId: number): Promise<Dat
     whatsapp: local.comprobantesWhatsapp || local.telefono,
     horarios: Number(horarios?.n ?? 0),
     zonas: Number(zonas?.n ?? 0),
+    direccionSoloTexto: Boolean(local.direccionSoloTexto),
     deliveryEnabled: Boolean(local.deliveryEnabled),
     takeawayEnabled: Boolean(local.takeawayEnabled),
     direccion: local.direccion,

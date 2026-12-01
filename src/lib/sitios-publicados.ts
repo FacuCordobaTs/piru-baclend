@@ -62,6 +62,7 @@ export function paginasApiPath(path: string): boolean {
     /^\/public\/restaurante\/id\/\d+$/.test(ruta) ||
     /^\/public\/restaurante\/[a-z0-9-]+$/i.test(ruta) ||
     /^\/public\/restaurante\/\d+\/(check-zona|geocodificar)$/.test(ruta) ||
+    /^\/public\/restaurante\/\d+\/direcciones(\/elegir)?$/.test(ruta) ||
     /^\/public\/restaurante\/\d+\/cliente\/[^/]+$/.test(ruta) ||
     /^\/public\/pedido\/(delivery|takeaway)\/\d+\/status$/.test(ruta) ||
     /^\/public\/marketing\/campanas\/[^/]+\/[^/]+$/.test(ruta) ||
