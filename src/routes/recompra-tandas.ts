@@ -16,6 +16,7 @@ import {
   pedidoUnificado as PedidoUnificadoTable,
   producto as ProductoTable,
   productoPuntos as ProductoPuntosTable,
+  recompraAutomatica as AutomaticaTable,
   recompraTanda as TandaTable,
   recompraTandaMensaje as MensajeTable,
   recuperoCliente as RecuperoClienteTable,
@@ -79,6 +80,17 @@ import {
   vinculadoActivo,
 } from '../lib/whatsapp-vinculado'
 import { asegurarCampanasMaestras } from './marketing'
+import {
+  calendarioDelPlan,
+  cantidadDeHoy,
+  DIAS_MAXIMO,
+  fechaAr,
+  finDelPlan,
+  inicioDelPlan,
+  planVencido,
+  POR_DIA_MAXIMO,
+  tocaArmarHoy,
+} from '../lib/recompra-automatica'
 
 const MS_HORA = 60 * 60 * 1000
 const MS_DIA = 24 * MS_HORA
@@ -398,8 +410,10 @@ const crearSchema = z.object({
 })
 
 /** El punto tal como lo ve el panel, con la preparación de su audiencia. */
-function puntoApi(punto: PuntoEnvio, prep?: ReturnType<typeof preparar>) {
+function puntoApi(punto: PuntoEnvio, prep?: ReturnType<typeof preparar>, lineas?: Map<number, string | null>) {
   return {
+    // Su número está vinculado (Ajustes → WhatsApp del local): puede salir solo y en piloto automático.
+    vinculado: punto.canal === 'manual' && lineas != null && lineas.size > 0 && lineaDelNumero(lineas, punto.numero) != null,
     clave: clavePunto(punto),
     alcance: punto.alcance,
     sucursalId: punto.sucursalId,
@@ -421,7 +435,89 @@ async function envioDeTandas(db: Db, restauranteId: number, tandas: { alcance: A
     t.sucursalId != null ? porId.get(t.sucursalId) : undefined,
   )
 }
+const automaticaSchema = z.object({
+  porDia: z.number().int().min(1).max(POR_DIA_MAXIMO),
+  dias: z.number().int().min(1).max(DIAS_MAXIMO),
+  presupuestoPorDia: z.number().min(0).max(10_000_000),
+  alcance: z.enum(['todo', 'local', 'sucursal']).optional().nullable(),
+  sucursalId: z.number().int().positive().optional().nullable(),
+})
 const idsSchema = z.object({ id: z.coerce.number().int().positive(), mid: z.coerce.number().int().positive() })
+
+type Contexto = NonNullable<Awaited<ReturnType<typeof contexto>>>
+
+/**
+ * Arma y guarda una tanda desde un punto: elige a los clientes, reparte el presupuesto y crea cada
+ * mensaje con su link. La usan el asistente (`POST /`) y el piloto automático.
+ */
+async function armarTanda(
+  db: Db,
+  restauranteId: number,
+  ctx: Contexto,
+  punto: PuntoEnvio,
+  anclaje: NonNullable<ReturnType<typeof anclajePublico>>,
+  { cantidad, presupuesto }: { cantidad: number; presupuesto: number },
+  opciones: { automaticaId?: number; enviarSola?: boolean } = {},
+): Promise<number> {
+  await asegurarCampanasMaestras(db, restauranteId)
+  const ahora = Date.now()
+  return db.transaction(async (tx) => {
+    const [insert] = await tx.insert(TandaTable).values({
+      restauranteId,
+      canal: punto.canal,
+      cantidadPedida: cantidad,
+      presupuesto: presupuesto.toFixed(2),
+      conPuntos: ctx.localTanda.puntos != null,
+      alcance: punto.alcance,
+      sucursalId: punto.sucursalId,
+      numeroEnvio: punto.numero,
+      automaticaId: opciones.automaticaId ?? null,
+      envioVinculadoAt: opciones.enviarSola ? new Date() : null,
+    })
+    const id = Number(insert.insertId)
+    const plan = planificarTanda({
+      elegibles: ctx.elegiblesDe(punto).perfiles,
+      cantidad,
+      presupuesto,
+      local: ctx.localTanda,
+      productos: ctx.base.catalogo,
+      semilla: id * 7919 + restauranteId,
+      ahora,
+    })
+    let asignado = 0
+    for (const [orden, m] of plan.entries()) {
+      const link = await crearLink(tx, { restauranteId, tandaId: id, m, anclaje, ahora })
+      const textos = componerTextos(m, link.link)
+      asignado += m.beneficio.costo
+      await tx.insert(MensajeTable).values({
+        restauranteId,
+        tandaId: id,
+        clienteId: m.perfil.cliente.id,
+        orden,
+        clienteNombre: m.perfil.cliente.nombre.slice(0, 255),
+        telefono: m.perfil.cliente.telefono!,
+        segmento: m.perfil.segmento,
+        angulo: m.angulo,
+        texto: textos.texto,
+        textoPlantilla: textos.textoPlantilla,
+        motivos: m.motivos,
+        datos: datosDe(m.perfil, ctx.localTanda.puntos != null, m.sinBeneficio),
+        beneficioTipo: m.beneficio.tipo,
+        beneficioValor: String(m.beneficio.tipo === 'puntos' ? m.beneficio.puntos : 'valor' in m.beneficio ? m.beneficio.valor : 0),
+        beneficioEtiqueta: m.beneficioEtiqueta,
+        costoMaximo: String(m.beneficio.costo),
+        vigenciaHoras: 'horas' in m.beneficio ? m.beneficio.horas : null,
+        link: link.link,
+        codigoDescuentoId: link.codigoDescuentoId,
+        enlaceId: link.enlaceId,
+        imagenUrl: m.imagenUrl,
+      })
+    }
+    await tx.update(TandaTable).set({ presupuestoAsignado: asignado.toFixed(2) })
+      .where(and(eq(TandaTable.restauranteId, restauranteId), eq(TandaTable.id, id)))
+    return id
+  })
+}
 
 export function crearRecompraTandasRoute() {
   const route = new Hono()
@@ -432,7 +528,8 @@ export function crearRecompraTandasRoute() {
     const ctx = await contexto(db, c.user.id)
     if (!ctx) return c.json({ success: false, message: 'Local no encontrado' }, 404)
     // Cada punto trae su propia audiencia: con sucursales, la primera pregunta es desde qué número.
-    const puntos = ctx.puntos.map((p) => puntoApi(p, p.motivo == null ? preparar(ctx.elegiblesDe(p)) : undefined))
+    const lineas = await lineasConectadas(db, c.user.id)
+    const puntos = ctx.puntos.map((p) => puntoApi(p, p.motivo == null ? preparar(ctx.elegiblesDe(p)) : undefined, lineas))
     return c.json({
       success: true,
       data: {
@@ -481,6 +578,7 @@ export function crearRecompraTandasRoute() {
         return {
           id: t.id,
           canal: t.canal,
+          automaticaId: t.automaticaId ?? null,
           envio: envioDe(t),
           createdAt: new Date(t.createdAt).toISOString(),
           presupuesto: numero(t.presupuesto),
@@ -495,6 +593,73 @@ export function crearRecompraTandasRoute() {
         }
       }),
     })
+  })
+
+  // ─── Piloto automático ────────────────────────────────────────────────────────────────────────
+  route.get('/automaticas', async (c: any) => {
+    return c.json({ success: true, data: await leerAutomaticas(db, c.user.id) })
+  })
+
+  route.post('/automaticas', zValidator('json', automaticaSchema), async (c: any) => {
+    const restauranteId = c.user.id as number
+    const datos = c.req.valid('json') as z.infer<typeof automaticaSchema>
+    const ctx = await contexto(db, restauranteId)
+    if (!ctx) return c.json({ success: false, message: 'Local no encontrado' }, 404)
+    if (!anclajePublico(ctx.local)) return c.json({ success: false, code: 'sin_tienda', message: 'Tu tienda todavía no tiene dirección: configurala para poder mandar links.' }, 422)
+    const resuelto = resolverPunto(ctx.puntos, { alcance: datos.alcance, sucursalId: datos.sucursalId })
+    if ('error' in resuelto) {
+      const { status, code, message } = resuelto.error
+      return c.json({ success: false, code, message }, status)
+    }
+    const punto = resuelto.punto
+    const lineas = await lineasConectadas(db, restauranteId)
+    if (punto.canal !== 'manual' || lineaDelNumero(lineas, punto.numero) == null) {
+      return c.json({ success: false, code: 'sin_vinculado', message: 'Vinculá el WhatsApp de ese número en Ajustes para que los mensajes salgan solos.' }, 409)
+    }
+    const vigentes = await db.select({ id: AutomaticaTable.id }).from(AutomaticaTable).where(and(
+      eq(AutomaticaTable.restauranteId, restauranteId),
+      inArray(AutomaticaTable.estado, ['activa', 'pausada']),
+      eq(AutomaticaTable.alcance, punto.alcance),
+      punto.sucursalId != null ? eq(AutomaticaTable.sucursalId, punto.sucursalId) : isNull(AutomaticaTable.sucursalId),
+    )).limit(1)
+    if (vigentes.length) return c.json({ success: false, code: 'ya_hay', message: 'Ese número ya tiene un piloto automático. Terminalo para armar otro.' }, 409)
+    const [insert] = await db.insert(AutomaticaTable).values({
+      restauranteId,
+      alcance: punto.alcance,
+      sucursalId: punto.sucursalId,
+      numeroEnvio: punto.numero,
+      porDia: datos.porDia,
+      dias: datos.dias,
+      presupuestoPorDia: datos.presupuestoPorDia.toFixed(2),
+      inicio: inicioDelPlan(),
+    })
+    // Si todavía es de día, la primera tanda sale hoy mismo.
+    await armarDiaAutomatica(db, Number(insert.insertId)).catch((error) => {
+      console.error('[tandas] No se pudo armar el primer día del piloto automático', { restauranteId, code: error?.code })
+    })
+    return c.json({ success: true, data: await leerAutomaticas(db, restauranteId) }, 201)
+  })
+
+  route.post('/automaticas/:id/:accion{pausar|reanudar|terminar}', zValidator('param', z.object({
+    id: z.coerce.number().int().positive(),
+    accion: z.enum(['pausar', 'reanudar', 'terminar']),
+  })), async (c: any) => {
+    const restauranteId = c.user.id as number
+    const { id, accion } = c.req.valid('param')
+    const [plan] = await db.select().from(AutomaticaTable)
+      .where(and(eq(AutomaticaTable.restauranteId, restauranteId), eq(AutomaticaTable.id, id))).limit(1)
+    if (!plan) return c.json({ success: false, message: 'No encontramos ese piloto automático.' }, 404)
+    if (plan.estado === 'terminada') return c.json({ success: false, message: 'Ese piloto automático ya terminó.' }, 409)
+    const estado = accion === 'pausar' ? 'pausada' : accion === 'terminar' || planVencido(plan) ? 'terminada' : 'activa'
+    await db.update(AutomaticaTable).set({ estado }).where(eq(AutomaticaTable.id, id))
+    // Las tandas del plan dejan de salir (o vuelven a salir) solas con él.
+    await db.update(TandaTable).set({ envioVinculadoAt: estado === 'activa' ? new Date() : null })
+      .where(and(eq(TandaTable.restauranteId, restauranteId), eq(TandaTable.automaticaId, id)))
+    if (estado === 'activa') {
+      await armarDiaAutomatica(db, id).catch(() => undefined)
+      void procesarEnviosVinculados(restauranteId)
+    }
+    return c.json({ success: true, data: await leerAutomaticas(db, restauranteId) })
   })
 
   route.post('/', zValidator('json', crearSchema), async (c: any) => {
@@ -514,63 +679,7 @@ export function crearRecompraTandasRoute() {
     if (!candidatos.perfiles.length) {
       return c.json({ success: false, code: 'sin_clientes', message: 'Ahora no hay clientes a los que convenga escribirles. Probá en unos días.' }, 409)
     }
-    await asegurarCampanasMaestras(db, restauranteId)
-
-    const ahora = Date.now()
-    const tandaId = await db.transaction(async (tx) => {
-      const [insert] = await tx.insert(TandaTable).values({
-        restauranteId,
-        canal: punto.canal,
-        cantidadPedida: cantidad,
-        presupuesto: presupuesto.toFixed(2),
-        conPuntos: ctx.localTanda.puntos != null,
-        alcance: punto.alcance,
-        sucursalId: punto.sucursalId,
-        numeroEnvio: punto.numero,
-      })
-      const id = Number(insert.insertId)
-      const plan = planificarTanda({
-        elegibles: candidatos.perfiles,
-        cantidad,
-        presupuesto,
-        local: ctx.localTanda,
-        productos: ctx.base.catalogo,
-        semilla: id * 7919 + restauranteId,
-        ahora,
-      })
-      let asignado = 0
-      for (const [orden, m] of plan.entries()) {
-        const link = await crearLink(tx, { restauranteId, tandaId: id, m, anclaje, ahora })
-        const textos = componerTextos(m, link.link)
-        asignado += m.beneficio.costo
-        await tx.insert(MensajeTable).values({
-          restauranteId,
-          tandaId: id,
-          clienteId: m.perfil.cliente.id,
-          orden,
-          clienteNombre: m.perfil.cliente.nombre.slice(0, 255),
-          telefono: m.perfil.cliente.telefono!,
-          segmento: m.perfil.segmento,
-          angulo: m.angulo,
-          texto: textos.texto,
-          textoPlantilla: textos.textoPlantilla,
-          motivos: m.motivos,
-          datos: datosDe(m.perfil, ctx.localTanda.puntos != null, m.sinBeneficio),
-          beneficioTipo: m.beneficio.tipo,
-          beneficioValor: String(m.beneficio.tipo === 'puntos' ? m.beneficio.puntos : 'valor' in m.beneficio ? m.beneficio.valor : 0),
-          beneficioEtiqueta: m.beneficioEtiqueta,
-          costoMaximo: String(m.beneficio.costo),
-          vigenciaHoras: 'horas' in m.beneficio ? m.beneficio.horas : null,
-          link: link.link,
-          codigoDescuentoId: link.codigoDescuentoId,
-          enlaceId: link.enlaceId,
-          imagenUrl: m.imagenUrl,
-        })
-      }
-      await tx.update(TandaTable).set({ presupuestoAsignado: asignado.toFixed(2) })
-        .where(and(eq(TandaTable.restauranteId, restauranteId), eq(TandaTable.id, id)))
-      return id
-    })
+    const tandaId = await armarTanda(db, restauranteId, ctx, punto, anclaje, { cantidad, presupuesto })
     return c.json({ success: true, data: await leerTanda(db, restauranteId, tandaId) }, 201)
   })
 
@@ -914,7 +1023,10 @@ async function procesarLinea(db: Db, restauranteId: number, linea: number, tanda
           if (enHorarioSilencio()) return
           const hoy = await envioVinculadoDeHoy(db, restauranteId, linea)
           if (hoy.enviadosHoy >= LIMITE_DIARIO_VINCULADO) return
-          const espera = esperaProximoEnvio({ ahora: Date.now(), ...hoy, azar })
+          const [{ n: pendientes }] = await db.select({ n: sql<number>`COUNT(*)` }).from(MensajeTable).where(and(
+            inArray(MensajeTable.tandaId, tandas.map((t) => t.id)), eq(MensajeTable.estado, 'pendiente'),
+          ))
+          const espera = esperaProximoEnvio({ ahora: Date.now(), ...hoy, pendientes: Number(pendientes), azar })
           if (espera <= 0) break
           await esperar(espera)
         }
@@ -938,6 +1050,7 @@ async function procesarLinea(db: Db, restauranteId: number, linea: number, tanda
 
 /** Retoma las tandas marcadas de todos los locales (al arrancar y periódicamente). */
 export async function reanudarEnviosVinculados() {
+  await armarTandasAutomaticas().catch(() => console.error('[tandas] No se pudo armar el piloto automático'))
   const db = drizzle(pool)
   const filas = await db.selectDistinct({ restauranteId: TandaTable.restauranteId }).from(TandaTable)
     .where(isNotNull(TandaTable.envioVinculadoAt))
@@ -996,6 +1109,118 @@ async function enviarUnoVinculado(db: Db, restauranteId: number, linea: number, 
     .where(and(eq(MensajeTable.restauranteId, restauranteId), eq(MensajeTable.id, m.id)))
   await arrancarBeneficio(db, restauranteId, m, ahora)
   return 'enviado'
+}
+
+// ─── Piloto automático ──────────────────────────────────────────────────────────────────────────
+//
+// Cada plan arma, una vez por día desde las 9, la tanda del día con su ritmo (menos lo que quedó
+// pendiente) y la marca para salir sola por el WhatsApp vinculado. El tick de index.ts lo llama cada
+// 20 min; `ultimo_dia_armado` se reclama antes de armar, así un día nunca se arma dos veces.
+
+const TANDAS_DEL_PLAN = (planId: number) => eq(TandaTable.automaticaId, planId)
+
+/** Arma la tanda de hoy de un plan si le toca. No hace nada si no le toca o si su WhatsApp no está conectado. */
+async function armarDiaAutomatica(db: Db, planId: number) {
+  const [plan] = await db.select().from(AutomaticaTable).where(eq(AutomaticaTable.id, planId)).limit(1)
+  if (!plan) return
+  const { restauranteId } = plan
+  if (plan.estado === 'activa' && planVencido(plan)) {
+    await db.update(AutomaticaTable).set({ estado: 'terminada' }).where(eq(AutomaticaTable.id, planId))
+    return
+  }
+  if (!tocaArmarHoy(plan)) return
+  // Con el WhatsApp desconectado no se arma: se vuelve a probar en el próximo tick.
+  const lineas = await lineasConectadas(db, restauranteId)
+  if (lineaDelNumero(lineas, plan.numeroEnvio) == null) return
+  const hoy = fechaAr()
+  const [reclamo] = await db.update(AutomaticaTable).set({ ultimoDiaArmado: hoy }).where(and(
+    eq(AutomaticaTable.id, planId),
+    or(isNull(AutomaticaTable.ultimoDiaArmado), ne(AutomaticaTable.ultimoDiaArmado, hoy)),
+  )) as any
+  if (!reclamo?.affectedRows) return
+
+  const ctx = await contexto(db, restauranteId)
+  const anclaje = ctx ? anclajePublico(ctx.local) : null
+  if (!ctx || !anclaje) return
+  const resuelto = resolverPunto(ctx.puntos, { alcance: plan.alcance, sucursalId: plan.sucursalId })
+  if ('error' in resuelto) return
+  const tandas = await db.select({ id: TandaTable.id }).from(TandaTable)
+    .where(and(eq(TandaTable.restauranteId, restauranteId), TANDAS_DEL_PLAN(planId)))
+  const [{ n: pendientes }] = tandas.length
+    ? await db.select({ n: sql<number>`COUNT(*)` }).from(MensajeTable).where(and(
+      inArray(MensajeTable.tandaId, tandas.map((t) => t.id)), eq(MensajeTable.estado, 'pendiente'),
+    ))
+    : [{ n: 0 }]
+  const cantidad = cantidadDeHoy(plan.porDia, Number(pendientes), ctx.elegiblesDe(resuelto.punto).perfiles.length)
+  if (cantidad > 0) {
+    await armarTanda(db, restauranteId, ctx, resuelto.punto, anclaje, {
+      cantidad,
+      // El presupuesto del día es para el ritmo completo: si hoy salen menos, se achica parejo.
+      presupuesto: Math.round((Number(plan.presupuestoPorDia) * cantidad) / plan.porDia),
+    }, { automaticaId: planId, enviarSola: true })
+  }
+  // Lo pendiente de días anteriores sigue saliendo solo.
+  await db.update(TandaTable).set({ envioVinculadoAt: new Date() })
+    .where(and(eq(TandaTable.restauranteId, restauranteId), TANDAS_DEL_PLAN(planId), isNull(TandaTable.envioVinculadoAt)))
+}
+
+/** Arma el día de todos los planes activos (tick de index.ts). */
+export async function armarTandasAutomaticas() {
+  const db = drizzle(pool)
+  const planes = await db.select({ id: AutomaticaTable.id }).from(AutomaticaTable).where(eq(AutomaticaTable.estado, 'activa'))
+  for (const { id } of planes) {
+    await armarDiaAutomatica(db, id).catch((error) => {
+      console.error('[tandas] No se pudo armar el día del piloto automático', { planId: id, code: error?.code })
+    })
+  }
+}
+
+/** Los planes del local para el panel: el calendario día por día y cómo les fue. */
+async function leerAutomaticas(db: Db, restauranteId: number) {
+  const planes = await db.select().from(AutomaticaTable).where(eq(AutomaticaTable.restauranteId, restauranteId))
+    .orderBy(desc(AutomaticaTable.createdAt)).limit(10)
+  if (!planes.length) return []
+  const tandas = await db.select({ id: TandaTable.id, automaticaId: TandaTable.automaticaId }).from(TandaTable)
+    .where(and(eq(TandaTable.restauranteId, restauranteId), inArray(TandaTable.automaticaId, planes.map((p) => p.id))))
+  const mensajes = tandas.length
+    ? await db.select({
+      id: MensajeTable.id, tandaId: MensajeTable.tandaId, clienteId: MensajeTable.clienteId,
+      estado: MensajeTable.estado, createdAt: MensajeTable.createdAt, enviadoAt: MensajeTable.enviadoAt,
+    }).from(MensajeTable).where(and(eq(MensajeTable.restauranteId, restauranteId), inArray(MensajeTable.tandaId, tandas.map((t) => t.id))))
+    : []
+  const vueltas = await resultados(db, restauranteId, mensajes)
+  const envioDe = await envioDeTandas(db, restauranteId, planes)
+  const lineas = await lineasConectadas(db, restauranteId)
+  const planDeTanda = new Map(tandas.map((t) => [t.id, t.automaticaId]))
+  // Un plan activo que ya pasó su último día se muestra terminado aunque el tick no haya pasado.
+  const orden = { activa: 0, pausada: 1, terminada: 2 } as const
+  return planes.map((p) => {
+    const estado = p.estado !== 'terminada' && planVencido(p) ? 'terminada' as const : p.estado
+    const suyos = mensajes.filter((m) => planDeTanda.get(m.tandaId) === p.id)
+    const enviados = suyos.filter((m) => m.estado === 'enviado')
+    const volvieron = enviados.filter((m) => vueltas.has(m.id))
+    return {
+      id: p.id,
+      estado,
+      porDia: p.porDia,
+      dias: p.dias,
+      presupuestoPorDia: numero(p.presupuestoPorDia),
+      inicio: p.inicio,
+      fin: finDelPlan(p),
+      envio: envioDe(p),
+      conectado: lineaDelNumero(lineas, p.numeroEnvio) != null,
+      calendario: calendarioDelPlan(p, suyos.map((m) => ({
+        creadoEl: fechaAr(new Date(m.createdAt).getTime()),
+        enviadoEl: m.estado === 'enviado' && m.enviadoAt ? fechaAr(new Date(m.enviadoAt).getTime()) : null,
+        descartado: m.estado === 'descartado',
+      }))),
+      enviados: enviados.length,
+      pendientes: suyos.filter((m) => m.estado === 'pendiente').length,
+      volvieron: volvieron.length,
+      ventas: volvieron.reduce((s, m) => s + (vueltas.get(m.id)?.total ?? 0), 0),
+      tandas: tandas.filter((t) => t.automaticaId === p.id).map((t) => t.id).sort((a, b) => b - a),
+    }
+  }).sort((a, b) => orden[a.estado] - orden[b.estado])
 }
 
 export const recompraTandasRoute = crearRecompraTandasRoute()

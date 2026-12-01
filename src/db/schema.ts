@@ -2477,6 +2477,30 @@ export const carritoPublico = mysqlTable("carrito_publico", {
 // Recompra por tandas: el dueño entra cuando quiere, elige a cuántos clientes escribirles y cuánto
 // invertir en beneficios, y el sistema arma una tanda de mensajes personalizados para mandar ahora.
 // Modelo y reglas: docs/CUSTOMERS_AND_GROWTH.md ("Recompra por tandas").
+// Recompra en piloto automático: N mensajes por día durante D días, desde un número vinculado.
+// Cada día, desde las 9, se arma sola la tanda del día (recompra_tanda.automatica_id) y sale por el
+// WhatsApp vinculado. Reglas en lib/recompra-automatica.ts.
+export const recompraAutomatica = mysqlTable("recompra_automatica", {
+  id: int("id").primaryKey().autoincrement(),
+  restauranteId: int("restaurante_id").references(() => restaurante.id).notNull(),
+  // Desde qué número sale, como en recompra_tanda.
+  alcance: mysqlEnum("alcance", ["todo", "local", "sucursal"]).notNull(),
+  sucursalId: int("sucursal_id").references(() => sucursal.id, { onDelete: "set null" }),
+  numeroEnvio: varchar("numero_envio", { length: 50 }),
+  porDia: int("por_dia").notNull(),
+  dias: int("dias").notNull(),
+  presupuestoPorDia: decimal("presupuesto_por_dia", { precision: 12, scale: 2 }).default("0.00").notNull(),
+  // Primer día del plan y último día en que se armó su tanda (fechas de Argentina, YYYY-MM-DD).
+  inicio: varchar("inicio", { length: 10 }).notNull(),
+  ultimoDiaArmado: varchar("ultimo_dia_armado", { length: 10 }),
+  estado: mysqlEnum("estado", ["activa", "pausada", "terminada"]).default("activa").notNull(),
+  createdAt: timestamp("created_at").defaultNow().notNull(),
+  updatedAt: timestamp("updated_at").defaultNow().onUpdateNow().notNull(),
+}, (table) => [
+  index("idx_recompra_automatica_estado").on(table.estado),
+  index("idx_recompra_automatica_rest").on(table.restauranteId, table.createdAt),
+]);
+
 export const recompraTanda = mysqlTable("recompra_tanda", {
   id: int("id").primaryKey().autoincrement(),
   restauranteId: int("restaurante_id").references(() => restaurante.id).notNull(),
@@ -2496,9 +2520,12 @@ export const recompraTanda = mysqlTable("recompra_tanda", {
   // El dueño pidió que la tanda salga sola por el WhatsApp vinculado. El envío sigue cada día,
   // respetando el tope diario, hasta que no queden pendientes. NULL = se manda a mano.
   envioVinculadoAt: timestamp("envio_vinculado_at"),
+  // La tanda la armó sola un plan de piloto automático (recompra_automatica). NULL = la armó el dueño.
+  automaticaId: int("automatica_id"),
   createdAt: timestamp("created_at").defaultNow().notNull(),
 }, (table) => [
   uniqueIndex("uq_recompra_tanda_rest_id").on(table.restauranteId, table.id),
+  index("idx_recompra_tanda_automatica").on(table.automaticaId),
   index("idx_recompra_tanda_rest_fecha").on(table.restauranteId, table.createdAt),
 ]);
 

@@ -16,7 +16,7 @@
 
 import { timingSafeEqual } from 'node:crypto'
 import { and, eq, sql } from 'drizzle-orm'
-import { cliente as ClienteTable, whatsappVinculado as VinculadoTable } from '../db/schema'
+import { cliente as ClienteTable, restaurante as RestauranteTable, sucursal as SucursalTable, whatsappVinculado as VinculadoTable } from '../db/schema'
 import { MODULE_KEYS, tieneModuloActivo } from './modulos'
 import { SILENCIO_DESDE_HORA } from './proteccion-base'
 
@@ -141,7 +141,36 @@ export function pedidosPorVinculado(lineas: Map<number, string | null>, sucursal
     porSucursal[s.id] = linea === LINEA_PRINCIPAL ? principal : lineas.has(linea)
   }
   const local = principal && sucursales.every((s) => porSucursal[s.id])
-  return { local, porSucursal }
+  return { local, porSucursal, principal }
+}
+
+/**
+ * La tienda deja de pedir el celular cuando el pedido llega a un WhatsApp vinculado. Apagado por
+ * defecto: hoy la vinculación es para Recompra y para marcar qué pedidos llegaron por WhatsApp. Se
+ * prende con `WA_VINCULADO_CHECKOUT_SIN_CELULAR=1` (no se muestra en el panel).
+ */
+export const checkoutSinCelular = () => process.env.WA_VINCULADO_CHECKOUT_SIN_CELULAR === '1'
+
+/**
+ * Para el panel de pedidos: dado el `sucursal_id` de un pedido, si su mensaje («Pedido #N») llega a
+ * un WhatsApp vinculado y conectado. Con dos sucursales y una sola vinculada, sólo los pedidos de esa
+ * dan true: de los demás no se puede saber si llegó.
+ */
+export async function vinculadoDelPedido(db: any, restauranteId: number): Promise<(sucursalId: number | null | undefined) => boolean> {
+  const lineas = await lineasConectadas(db, restauranteId)
+  if (lineas.size === 0) return () => false
+  const [local] = await db.select({ comprobantesWhatsapp: RestauranteTable.comprobantesWhatsapp, telefono: RestauranteTable.telefono })
+    .from(RestauranteTable).where(eq(RestauranteTable.id, restauranteId)).limit(1)
+  const sucursales: SucursalLinea[] = await db.select({
+    id: SucursalTable.id, activo: SucursalTable.activo, whatsappEnabled: SucursalTable.whatsappEnabled, whatsappNumber: SucursalTable.whatsappNumber,
+  }).from(SucursalTable).where(eq(SucursalTable.restauranteId, restauranteId))
+  const { porSucursal, principal } = pedidosPorVinculado(lineas, sucursales, numeroDelLocal(local))
+  return (sucursalId) => (sucursalId == null ? principal : porSucursal[sucursalId] ?? principal)
+}
+
+/** Un pedido que la tienda manda al WhatsApp del local (no lo cargó el local, ni la IA, ni es de mesa). */
+export function pedidoDeLaTienda(p: { tipo: string; anotadoManualmente?: boolean | null; creadoPorIa?: boolean | null; creadoPorUsuarioId?: number | null }): boolean {
+  return (p.tipo === 'delivery' || p.tipo === 'takeaway') && !p.anotadoManualmente && !p.creadoPorIa && p.creadoPorUsuarioId == null
 }
 
 /** El número al que la tienda manda los pedidos sin sucursal propia (checkoutWhatsapp.ts). */
@@ -216,13 +245,15 @@ export async function telefonoDelCliente(db: any, restauranteId: number, telefon
 
 /**
  * Cuánto esperar antes del próximo envío automático de una línea. Reparte lo que queda del tope de
- * hoy en lo que queda del día permitido (hasta el silencio menos un margen), medido desde el último
+ * hoy (o los pendientes, si son menos) en lo que queda del día permitido (hasta el silencio menos un margen), medido desde el último
  * envío, con ±30 % al azar para que no tenga ritmo de máquina (sin pasarse del fin del día). Sin envíos hoy, sale ya. Con el tope
  * entero disponible a las 9, queda ~25 min entre mensajes; si el dueño lo pide tarde, se achica.
  */
-export function esperaProximoEnvio(p: { ahora: number; ultimoEnvio: Date | null; enviadosHoy: number; azar?: number }): number {
+export function esperaProximoEnvio(p: { ahora: number; ultimoEnvio: Date | null; enviadosHoy: number; pendientes?: number; azar?: number }): number {
   if (!p.ultimoEnvio) return 0
-  const restantes = Math.max(1, LIMITE_DIARIO_VINCULADO - p.enviadosHoy)
+  // Lo que falta salir hoy: el cupo del día, o menos si hay menos pendientes (10 por día se reparten
+  // en todo el día igual que 30).
+  const restantes = Math.max(1, Math.min(LIMITE_DIARIO_VINCULADO - p.enviadosHoy, p.pendientes ?? Infinity))
   const ultimo = p.ultimoEnvio.getTime()
   const fin = inicioDelDiaAr(p.ahora).getTime() + SILENCIO_DESDE_HORA * 60 * 60 * 1000 - MARGEN_FIN_DIA_MS
   const intervalo = Math.max(PAUSA_MINIMA_MS, (fin - ultimo) / restantes)

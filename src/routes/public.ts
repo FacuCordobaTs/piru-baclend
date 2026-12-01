@@ -1,5 +1,5 @@
 import { calcularBeneficioCupon } from '../lib/cupones'
-import { lineasConectadas, numeroDelLocal, pedidosPorVinculado } from '../lib/whatsapp-vinculado'
+import { checkoutSinCelular, lineasConectadas, numeroDelLocal, pedidosPorVinculado } from '../lib/whatsapp-vinculado'
 import { sucursalPublica } from '../lib/sucursales-operacion'
 import { Hono, type Context } from 'hono'
 import { pool } from '../db'
@@ -254,6 +254,7 @@ publicRoute.use('/takeaway/create', protegerAltaPedidoPublico)
 
 /** El celular llega con el mensaje del pedido vaya a la sucursal que vaya (ver pedidosPorVinculado). */
 async function todasLasLineasVinculadas(db: any, restauranteId: number): Promise<boolean> {
+    if (!checkoutSinCelular()) return false
     const lineas = await lineasConectadas(db, restauranteId)
     if (lineas.size === 0) return false
     const sucursales = await db.select({
@@ -466,8 +467,9 @@ const obtenerRestaurantePublico = async (c: Context) => {
             .where(sucursalPublica(restauranteId))
         // WhatsApp vinculado por línea: cada sucursal dice si su pedido llega a un WhatsApp vinculado
         // (entonces el celular sale del mensaje y la tienda no lo pide).
+        // Apagado por defecto (checkoutSinCelular): la tienda sigue pidiendo el celular.
         const vinculadoPedidos = pedidosPorVinculado(
-            await lineasConectadas(db, restauranteId).catch(() => new Map<number, string | null>()),
+            checkoutSinCelular() ? await lineasConectadas(db, restauranteId).catch(() => new Map<number, string | null>()) : new Map<number, string | null>(),
             sucursalesRaw,
             numeroDelLocal(restaurante[0]),
         )

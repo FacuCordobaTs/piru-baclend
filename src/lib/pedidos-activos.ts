@@ -24,6 +24,7 @@ import {
 } from './metodos-pago'
 import { filtroSucursalOperacion } from './sucursales-operacion'
 import { wsManager } from '../websocket/manager'
+import { pedidoDeLaTienda, vinculadoDelPedido } from './whatsapp-vinculado'
 
 type Db = MySql2Database<Record<string, never>>
 
@@ -58,6 +59,7 @@ export async function enrichItemsWithProductInfo(db: Db, itemsRaw: any[]) {
 
 export const PEDIDO_LIST_PROJECTION = {
   id: PedidoUnificadoTable.id,
+  restauranteId: PedidoUnificadoTable.restauranteId,
   tipo: PedidoUnificadoTable.tipo,
   direccion: PedidoUnificadoTable.direccion,
   nombreCliente: PedidoUnificadoTable.nombreCliente,
@@ -97,6 +99,8 @@ export const PEDIDO_LIST_PROJECTION = {
   grupal: PedidoUnificadoTable.grupal,
   creadoPorIa: PedidoUnificadoTable.creadoPorIa,
   anotadoManualmente: PedidoUnificadoTable.anotadoManualmente,
+  // El mensaje «Pedido #N» llegó al WhatsApp vinculado del local (ver whatsappLlego abajo).
+  whatsappConfirmadoAt: PedidoUnificadoTable.whatsappConfirmadoAt,
   campanaId: sql<number | null>`COALESCE(${PedidoUnificadoTable.marketingCampanaId}, ${PedidoMarketingAtribucionTable.campanaId})`,
   campanaNombre: MarketingCampanaTable.nombre,
   campanaSlug: MarketingCampanaTable.slug,
@@ -230,6 +234,18 @@ export async function selectPedidosEnriquecidos(
   if (opts?.offset != null) q = q.offset(opts.offset)
   const pedidos = await q
 
+  // WhatsApp vinculado: para cada pedido de la tienda cuyo número está vinculado, si el mensaje llegó
+  // (true) o no (false). null = no se puede saber (pedido del local, o su WhatsApp no está vinculado).
+  const vinculadoDe = new Map<number, Promise<(sucursalId: number | null | undefined) => boolean>>()
+  const whatsappLlego = async (pedido: any): Promise<boolean | null> => {
+    if (pedido.whatsappConfirmadoAt) return true
+    if (!pedidoDeLaTienda(pedido)) return null
+    if (!vinculadoDe.has(pedido.restauranteId)) {
+      vinculadoDe.set(pedido.restauranteId, vinculadoDelPedido(db, pedido.restauranteId).catch(() => () => false))
+    }
+    return (await vinculadoDe.get(pedido.restauranteId)!)(pedido.sucursalId) ? false : null
+  }
+
   return Promise.all(
     pedidos.map(async (pedido: any) => {
       const itemsRaw = await db
@@ -254,7 +270,12 @@ export async function selectPedidosEnriquecidos(
         .leftJoin(ProductoTable, eq(ItemPedidoUnificadoTable.productoId, ProductoTable.id))
         .where(eq(ItemPedidoUnificadoTable.pedidoId, pedido.id))
       const items = await enrichItemsWithProductInfo(db, itemsRaw)
-      return { ...pedido, items, totalItems: items.reduce((s: number, i: any) => s + (i.cantidad || 1), 0) }
+      return {
+        ...pedido,
+        items,
+        totalItems: items.reduce((s: number, i: any) => s + (i.cantidad || 1), 0),
+        whatsappLlego: await whatsappLlego(pedido),
+      }
     })
   )
 }

@@ -1,6 +1,6 @@
 import { describe, expect, test } from 'bun:test'
 import {
-  decidirConfirmacion, esperaProximoEnvio, inicioDelDiaAr, LIMITE_DIARIO_VINCULADO, PAUSA_MINIMA_MS, lineaDelNumero, lineaDeSucursal, mismaLinea, numeroDelLocal, pedidosPorVinculado, sucursalQueAbsorbe, VENTANA_CONFIRMACION_MS,
+  decidirConfirmacion, esperaProximoEnvio, inicioDelDiaAr, LIMITE_DIARIO_VINCULADO, PAUSA_MINIMA_MS, lineaDelNumero, lineaDeSucursal, checkoutSinCelular, mismaLinea, numeroDelLocal, pedidoDeLaTienda, pedidosPorVinculado, sucursalQueAbsorbe, VENTANA_CONFIRMACION_MS,
 } from './whatsapp-vinculado'
 
 const ahora = Date.parse('2026-11-25T20:00:00Z')
@@ -54,7 +54,7 @@ describe('líneas por sucursal', () => {
     expect(soloPrincipal.local).toBe(false)
     const todas = pedidosPorVinculado(new Map([[0, 'a'], [1, 'b'], [2, 'c']]), sucursales)
     expect(todas.local).toBe(true)
-    expect(pedidosPorVinculado(new Map([[1, 'b']]), [sucursal(1)])).toEqual({ local: false, porSucursal: { 1: true } })
+    expect(pedidosPorVinculado(new Map([[1, 'b']]), [sucursal(1)])).toEqual({ local: false, porSucursal: { 1: true }, principal: false })
     expect(pedidosPorVinculado(new Map([[0, 'a']]), []).local).toBe(true)
     expect(pedidosPorVinculado(new Map(), []).local).toBe(false)
   })
@@ -94,6 +94,10 @@ describe('esperaProximoEnvio', () => {
     const tarde = esperaProximoEnvio({ ahora: ar('20:00'), ultimoEnvio: new Date(ar('20:00')), enviadosHoy: 1, azar: 0.5 })
     expect(tarde).toBeLessThan(5 * MIN)
   })
+  test('con pocos pendientes, los reparte en todo el día', () => {
+    const espera = esperaProximoEnvio({ ahora: ar('09:00'), ultimoEnvio: new Date(ar('09:00')), enviadosHoy: 1, pendientes: 9, azar: 0.5 })
+    expect(espera).toBe(Math.round((12.75 * 60 * MIN) / 9))
+  })
   test('descuenta el tiempo que ya pasó desde el último envío', () => {
     const base = { ultimoEnvio: new Date(ar('09:00')), enviadosHoy: 1, azar: 0.5 }
     const recien = esperaProximoEnvio({ ...base, ahora: ar('09:00') })
@@ -120,10 +124,36 @@ describe('número del local igual al de una sucursal (Che Milanesa)', () => {
   })
   test('vinculado como sucursal, cuenta también para los pedidos que van al número del local', () => {
     const lineas = new Map<number, string | null>([[1, '5493425246254'], [2, '5493425261437']])
-    expect(pedidosPorVinculado(lineas, sucursales, numeroLocal)).toEqual({ local: true, porSucursal: { 1: true, 2: true, 3: true } })
+    expect(pedidosPorVinculado(lineas, sucursales, numeroLocal)).toEqual({ local: true, porSucursal: { 1: true, 2: true, 3: true }, principal: true })
     // Sin pasar el número del local, como antes: la principal no está vinculada.
     expect(pedidosPorVinculado(lineas, sucursales).porSucursal[3]).toBe(false)
     const soloOtra = new Map<number, string | null>([[2, '5493425261437']])
-    expect(pedidosPorVinculado(soloOtra, sucursales, numeroLocal)).toEqual({ local: false, porSucursal: { 1: false, 2: true, 3: false } })
+    expect(pedidosPorVinculado(soloOtra, sucursales, numeroLocal)).toEqual({ local: false, porSucursal: { 1: false, 2: true, 3: false }, principal: false })
+  })
+})
+
+describe('pedidos que llegan por WhatsApp', () => {
+  test('sólo los de la tienda: no los del local, la IA ni las mesas', () => {
+    expect(pedidoDeLaTienda({ tipo: 'delivery' })).toBe(true)
+    expect(pedidoDeLaTienda({ tipo: 'takeaway', anotadoManualmente: false, creadoPorIa: false, creadoPorUsuarioId: null })).toBe(true)
+    expect(pedidoDeLaTienda({ tipo: 'delivery', anotadoManualmente: true })).toBe(false)
+    expect(pedidoDeLaTienda({ tipo: 'delivery', creadoPorIa: true })).toBe(false)
+    expect(pedidoDeLaTienda({ tipo: 'delivery', creadoPorUsuarioId: 4 })).toBe(false)
+    expect(pedidoDeLaTienda({ tipo: 'mesa' })).toBe(false)
+  })
+  test('dos sucursales y sólo una vinculada: sólo sus pedidos esperan el mensaje', () => {
+    const suc = (id: number, whatsappNumber: string) => ({ id, activo: true, whatsappEnabled: true, whatsappNumber })
+    const r = pedidosPorVinculado(new Map([[1, '5493411111111']]), [suc(1, '3411111111'), suc(2, '3412222222')], '3419999999')
+    expect(r.porSucursal).toEqual({ 1: true, 2: false })
+    expect(r.principal).toBe(false)
+  })
+  test('la tienda sigue pidiendo el celular salvo que se prenda a propósito', () => {
+    const antes = process.env.WA_VINCULADO_CHECKOUT_SIN_CELULAR
+    delete process.env.WA_VINCULADO_CHECKOUT_SIN_CELULAR
+    expect(checkoutSinCelular()).toBe(false)
+    process.env.WA_VINCULADO_CHECKOUT_SIN_CELULAR = '1'
+    expect(checkoutSinCelular()).toBe(true)
+    if (antes == null) delete process.env.WA_VINCULADO_CHECKOUT_SIN_CELULAR
+    else process.env.WA_VINCULADO_CHECKOUT_SIN_CELULAR = antes
   })
 })
