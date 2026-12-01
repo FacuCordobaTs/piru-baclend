@@ -4,7 +4,7 @@ import { cartaJsonSchema, INSTRUCTIVO_CARTA_JSON, negocioCartaJsonSchema } from 
 import { esAsset, esCodigo, LIMITES, pathValido } from './sitios-reglas'
 
 /**
- * Tiendas demo que arma el servidor de prospección (`/api/prospeccion/*`).
+ * Tiendas demo que arma Piru Bot para la prospección (`/api/prospeccion/*`).
  *
  * El JSON de la tienda cubre lo que pide el onboarding del admin (`pages/Onboarding.tsx`): negocio,
  * colores, horarios, entrega, pagos y carta. Todo lo que no viene toma el mismo valor por defecto

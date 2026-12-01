@@ -36,8 +36,8 @@ import { sitiosRoute } from './sitios'
 import { zonaDeliveryRoute } from './zona-delivery'
 
 /**
- * API de servicio del servidor de prospección (`prospeccion/backend`). Ver
- * `prospeccion/docs/contrato-backend-piru.md`.
+ * API de servicio de la prospección (la usa Piru Bot, `pirubot/src/piru.ts`). Ver
+ * `pirubot/docs/contrato-backend-piru.md`.
  *
  * Una API key fija (`PROSPECCION_API_KEY`) reemplaza a la sesión del dueño. No reimplementa nada:
  * cada paso llama en proceso a la ruta que ya usa la UI (onboarding, carta-ia, zona-delivery,
@@ -365,7 +365,7 @@ export const prospeccionRoute = new Hono()
     })
   })
 
-  // Categorías de la carta: el CRM las lista y cambia su orden mientras la tienda siga sin dueño.
+  // Categorías de la carta: Piru Bot las lista y cambia su orden mientras la tienda siga sin dueño.
   .get('/tiendas/:id{[0-9]+}/categorias', async (c) => {
     const local = await tiendaProspecto(idDe(c))
     if (!local) return c.json({ error: 'Tienda no encontrada' }, 404)
