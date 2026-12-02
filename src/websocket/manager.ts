@@ -1,7 +1,7 @@
 import { calcularBeneficioCupon } from '../lib/cupones'
 import { MODULE_KEYS, tieneModuloActivo } from '../lib/modulos'
-import { findZoneForPoint } from '../utils/geo'
 import { sucursalPublica } from '../lib/sucursales-operacion'
+import { cantidadSala, decidirEnvioSala, resolverItemsSala } from '../lib/sala-precios'
 // src/websocket/manager.ts
 import { drizzle } from 'drizzle-orm/mysql2';
 import { construirRosterParticipantes, normalizarNombreComensal, normalizarTelefonoCliente, resolverClienteParaPedido } from '../lib/clientes-identidad'
@@ -36,6 +36,8 @@ type ItemEstado = 'pending' | 'preparing' | 'delivered' | 'served' | 'cancelled'
 // Cache para pedidos de sala recién creados (fallback polling cuando WS no llega)
 export interface SalaOrderCacheEntry {
   token: string
+  /** Local de la sala: un sitio de Páginas sólo puede leer los de su local. */
+  restauranteId: number
   pedidoId: number
   tipoPedido: 'delivery' | 'takeaway'
   total: string
@@ -490,6 +492,16 @@ class WebSocketManager {
         this.actualizarConfirmacionPorDesconexion(mesaId, clienteId);
       }
 
+      // Quien se fue no puede dejar tomada la edición del checkout grupal: nadie más podría
+      // completar los datos de entrega.
+      if (session.checkoutEditSemaphore?.clienteId === clienteId) {
+        session.checkoutEditSemaphore = undefined;
+        this.broadcast(mesaId, {
+          type: 'CHECKOUT_DATOS_ACTUALIZADOS',
+          payload: { checkoutData: session.checkoutDeliveryData, editandoPor: null },
+        }, ws);
+      }
+
       // Solo actualizar estado de mesas para admins (sin notificación)
       if (clienteExistia) {
         this.broadcastEstadoToAdmins(mesaId);
@@ -615,48 +627,28 @@ class WebSocketManager {
     };
   }
 
-  // Agregar item al pedido
-  async agregarItem(pedidoId: number, mesaId: number, item: ItemPedidoWS) {
-    const [origen] = mesaId >= 1000000
-      ? await this.db.select({ restauranteId: SalaTable.restauranteId }).from(SalaTable).where(eq(SalaTable.id, mesaId - 1000000)).limit(1)
-      : await this.db.select({ restauranteId: MesaTable.restauranteId }).from(MesaTable).where(eq(MesaTable.id, mesaId)).limit(1);
-    if (!origen?.restauranteId) return null;
-    const [disponible] = await this.db.select({ id: ProductoTable.id }).from(ProductoTable).where(and(
-      eq(ProductoTable.id, item.productoId), eq(ProductoTable.restauranteId, origen.restauranteId),
-      isNull(ProductoTable.eventoSucursalId), eq(ProductoTable.activo, true), eq(ProductoTable.soloCanjePuntos, false),
-    )).limit(1);
-    if (!disponible) {
-      this.broadcast(mesaId, { type: 'ERROR', payload: { message: 'El producto no está disponible en la tienda.' } });
-      return null;
-    }
-    // Sala (pedido grupal): items en memoria, sin DB legacy
+  // Agregar item al pedido. `ws` es quien lo agregó: en una sala, los errores van sólo a esa persona.
+  async agregarItem(pedidoId: number, mesaId: number, item: ItemPedidoWS, ws?: any) {
+    // Sala (pedido grupal): ítems en memoria. Precio, nombres y opciones salen de la carta del
+    // local (`lib/sala-precios.ts`), nunca de lo que manda el navegador.
     if (mesaId >= 1000000) {
       const session = this.sessions.get(mesaId);
       if (!session) return null;
-
-      if (!session.items) session.items = [];
-
-      // Obtener nombre e imagen del producto
-      const producto = await this.db
-        .select({ nombre: ProductoTable.nombre, imagenUrl: ProductoTable.imagenUrl, permiteNota: ProductoTable.permiteNota })
-        .from(ProductoTable)
-        .where(eq(ProductoTable.id, item.productoId))
-        .limit(1);
-
-      // Resolver nombres de ingredientes excluidos
-      let ingredientesExcluidosNombres: string[] = [];
-      if (item.ingredientesExcluidos && item.ingredientesExcluidos.length > 0) {
-        const { inArray } = await import('drizzle-orm');
-        const ingredientes = await this.db
-          .select({ nombre: IngredienteTable.nombre })
-          .from(IngredienteTable)
-          .where(inArray(IngredienteTable.id, item.ingredientesExcluidos));
-        ingredientesExcluidosNombres = ingredientes.map(i => i.nombre);
+      const [sala] = await this.db.select({ restauranteId: SalaTable.restauranteId }).from(SalaTable)
+        .where(eq(SalaTable.id, mesaId - 1000000)).limit(1);
+      if (!sala?.restauranteId) return null;
+      const avisar = (message: string) => {
+        const error = JSON.stringify({ type: 'ERROR', payload: { message } });
+        if (ws?.readyState === 1) ws.send(error);
+        else this.broadcast(mesaId, { type: 'ERROR', payload: { message } });
+      };
+      const resuelto = await resolverItemsSala(this.db, sala.restauranteId, [item]);
+      if (!resuelto.ok) {
+        avisar(resuelto.error);
+        return null;
       }
-
-      const baseNombre = producto[0]?.nombre || item.nombreProducto || 'Producto';
-      const nombresVariantes = [item.varianteNombre, item.varianteSecundariaNombre].filter(Boolean).join(' · ')
-      const nombreProducto = nombresVariantes ? `${baseNombre} - ${nombresVariantes}` : baseNombre;
+      const [linea] = resuelto.items;
+      if (!session.items) session.items = [];
 
       const clienteTelefono = item.clienteTelefono
         || session.clientes.find(c => normalizarNombreComensal(c.nombre) === normalizarNombreComensal(item.clienteNombre))?.telefono
@@ -664,21 +656,21 @@ class WebSocketManager {
 
       const newItem: ItemPedidoWS = {
         id: this.salaItemIdCounter++,
-        productoId: item.productoId,
+        productoId: linea.productoId,
         clienteNombre: item.clienteNombre,
         clienteTelefono,
-        cantidad: item.cantidad,
-        precioUnitario: item.precioUnitario,
-        nombreProducto,
-        imagenUrl: producto[0]?.imagenUrl || null,
-        ingredientesExcluidos: item.ingredientesExcluidos || [],
-        ingredientesExcluidosNombres,
-        agregados: item.agregados || [],
-        nota: producto[0]?.permiteNota ? (item.nota?.trim().slice(0, 500) || null) : null,
-        varianteId: item.varianteId,
-        varianteNombre: item.varianteNombre,
-        varianteSecundariaId: item.varianteSecundariaId,
-        varianteSecundariaNombre: item.varianteSecundariaNombre,
+        cantidad: linea.cantidad,
+        precioUnitario: linea.precioUnitario,
+        nombreProducto: linea.nombreProducto,
+        imagenUrl: linea.imagenUrl,
+        ingredientesExcluidos: linea.ingredientesExcluidos,
+        ingredientesExcluidosNombres: linea.ingredientesExcluidosNombres,
+        agregados: linea.agregados,
+        nota: linea.nota,
+        varianteId: linea.varianteId,
+        varianteNombre: linea.varianteNombre,
+        varianteSecundariaId: linea.varianteSecundariaId,
+        varianteSecundariaNombre: linea.varianteSecundariaNombre,
         postConfirmacion: false,
         estado: 'pending',
       };
@@ -696,6 +688,17 @@ class WebSocketManager {
 
       this.broadcastEstadoToAdmins(mesaId);
       return newItem;
+    }
+
+    const [origen] = await this.db.select({ restauranteId: MesaTable.restauranteId }).from(MesaTable).where(eq(MesaTable.id, mesaId)).limit(1);
+    if (!origen?.restauranteId) return null;
+    const [disponible] = await this.db.select({ id: ProductoTable.id }).from(ProductoTable).where(and(
+      eq(ProductoTable.id, item.productoId), eq(ProductoTable.restauranteId, origen.restauranteId),
+      isNull(ProductoTable.eventoSucursalId), eq(ProductoTable.activo, true), eq(ProductoTable.soloCanjePuntos, false),
+    )).limit(1);
+    if (!disponible) {
+      this.broadcast(mesaId, { type: 'ERROR', payload: { message: 'El producto no está disponible en la tienda.' } });
+      return null;
     }
 
     // Verificar estado del pedido para determinar si es post-confirmación
@@ -873,8 +876,11 @@ class WebSocketManager {
     if (mesaId >= 1000000) {
       const session = this.sessions.get(mesaId);
       if (!session) return;
+      // La cantidad multiplica el precio: sólo enteros de 1 a 99.
+      const valida = cantidadSala(cantidad);
+      if (!valida) return;
       const itemIdx = (session.items || []).findIndex(i => i.id === itemId);
-      if (itemIdx >= 0) session.items![itemIdx].cantidad = cantidad;
+      if (itemIdx >= 0) session.items![itemIdx].cantidad = valida;
       this.broadcast(mesaId, {
         type: 'PEDIDO_ACTUALIZADO',
         payload: { items: session.items || [], pedido: null },
@@ -1366,6 +1372,31 @@ class WebSocketManager {
     }
   }
 
+  /**
+   * Envío de un pedido de sala, con las reglas del alta individual (`POST /public/delivery/create`):
+   * con zonas y coordenadas, la zona donde cae la dirección (y su sede, que tiene que estar activa);
+   * con «mismo precio para todos» (`direccionSoloTexto`) o sin zonas, el envío fijo del local.
+   */
+  private async envioDeSala(
+    restauranteId: number,
+    restaurante: { direccionSoloTexto: boolean | null; deliveryFee: string | null },
+    checkoutData: { lat: number | null; lng: number | null },
+  ): Promise<{ deliveryFee: number; zonaNombre: string | null; sucursalId?: number | null } | { error: string }> {
+    const usaZonas = !restaurante.direccionSoloTexto && checkoutData.lat != null && checkoutData.lng != null;
+    const zonas = usaZonas
+      ? await this.db.select().from(ZonaDeliveryTable).where(eq(ZonaDeliveryTable.restauranteId, restauranteId))
+      : [];
+    const envio = decidirEnvioSala(restaurante, zonas, checkoutData);
+    if (envio.tipo === 'fuera') return { error: 'La dirección está fuera del área de delivery. Probá Take Away.' };
+    if (envio.tipo === 'fijo') return { deliveryFee: envio.deliveryFee, zonaNombre: null };
+    if (envio.sucursalId) {
+      const [sede] = await this.db.select({ activo: SucursalTable.activo }).from(SucursalTable)
+        .where(and(eq(SucursalTable.id, envio.sucursalId), sucursalPublica(restauranteId))).limit(1);
+      if (!sede?.activo) return { error: 'El local de esta zona no está disponible en este momento.' };
+    }
+    return { deliveryFee: envio.deliveryFee, zonaNombre: envio.zonaNombre, sucursalId: envio.sucursalId };
+  }
+
   // Confirmar pedido de sala: crear pedidoUnificado, asignar Cucuru, broadcast SALA_PEDIDO_CREADO
   async confirmarPedidoSala(pedidoId: number, mesaId: number, session: MesaSession) {
     const salaId = mesaId - 1000000;
@@ -1390,30 +1421,8 @@ class WebSocketManager {
     }
 
     try {
-      // Items desde memoria (no desde DB legacy)
-      const items = (session.items || []).map(i => {
-        const clienteTelefono = i.clienteTelefono
-          || session.clientes.find(c => c.nombre === i.clienteNombre)?.telefono
-          || (i.clienteNombre === checkoutData.nombre ? checkoutData.telefono : null);
-        return {
-          productoId: i.productoId,
-          clienteNombre: i.clienteNombre,
-          clienteTelefono: clienteTelefono || null,
-          cantidad: i.cantidad || 1,
-          precioUnitario: i.precioUnitario,
-          ingredientesExcluidos: i.ingredientesExcluidos || null,
-          ingredientesExcluidosNombres: i.ingredientesExcluidosNombres || [],
-          agregados: i.agregados || null,
-          nombreProducto: i.nombreProducto || 'Producto',
-          varianteId: i.varianteId || null,
-          varianteNombre: i.varianteNombre || null,
-          varianteSecundariaId: i.varianteSecundariaId || null,
-          varianteSecundariaNombre: i.varianteSecundariaNombre || null,
-          nota: i.nota?.trim() || null,
-        };
-      });
-
-      if (items.length === 0) {
+      const enMemoria = session.items || [];
+      if (enMemoria.length === 0) {
         this.broadcast(mesaId, { type: 'ERROR', payload: { message: 'El pedido está vacío.' } });
         return;
       }
@@ -1424,17 +1433,35 @@ class WebSocketManager {
         return;
       }
 
-      // Volver a validar: el carrito puede ser anterior a la asignación al evento.
-      const { inArray } = await import('drizzle-orm');
-      const idsProductos = Array.from(new Set(items.map(i => i.productoId)));
-      const disponibles = await this.db.select({ id: ProductoTable.id }).from(ProductoTable).where(and(
-        inArray(ProductoTable.id, idsProductos), eq(ProductoTable.restauranteId, sala[0].restauranteId!),
-        isNull(ProductoTable.eventoSucursalId), eq(ProductoTable.activo, true), eq(ProductoTable.soloCanjePuntos, false),
-      ));
-      if (disponibles.length !== idsProductos.length) {
-        this.broadcast(mesaId, { type: 'ERROR', payload: { message: 'Hay productos que ya no están disponibles en la tienda. Revisá el pedido.' } });
+      // Precios, opciones y disponibilidad se vuelven a resolver contra la carta actual: lo que
+      // está en memoria pudo quedar viejo (o venir de un cliente que mandó otro precio).
+      const resueltos = await resolverItemsSala(this.db, sala[0].restauranteId!, enMemoria);
+      if (!resueltos.ok) {
+        this.broadcast(mesaId, { type: 'ERROR', payload: { message: resueltos.error } });
         return;
       }
+      const items = enMemoria.map((i, indice) => {
+        const r = resueltos.items[indice];
+        const clienteTelefono = i.clienteTelefono
+          || session.clientes.find(c => c.nombre === i.clienteNombre)?.telefono
+          || (i.clienteNombre === checkoutData.nombre ? checkoutData.telefono : null);
+        return {
+          productoId: r.productoId,
+          clienteNombre: i.clienteNombre,
+          clienteTelefono: clienteTelefono || null,
+          cantidad: r.cantidad,
+          precioUnitario: r.precioUnitario,
+          ingredientesExcluidos: r.ingredientesExcluidos.length ? r.ingredientesExcluidos : null,
+          ingredientesExcluidosNombres: r.ingredientesExcluidosNombres,
+          agregados: r.agregados.length ? r.agregados : null,
+          nombreProducto: r.nombreProducto,
+          varianteId: r.varianteId ?? null,
+          varianteNombre: r.varianteNombre ?? null,
+          varianteSecundariaId: r.varianteSecundariaId ?? null,
+          varianteSecundariaNombre: r.varianteSecundariaNombre ?? null,
+          nota: r.nota,
+        };
+      });
 
       const restaurante = await this.db.select({
         id: RestauranteTable.id,
@@ -1444,10 +1471,20 @@ class WebSocketManager {
         cucuruConfigurado: RestauranteTable.cucuruConfigurado,
         direccionSoloTexto: RestauranteTable.direccionSoloTexto,
         deliveryFee: RestauranteTable.deliveryFee,
+        deliveryEnabled: RestauranteTable.deliveryEnabled,
+        takeawayEnabled: RestauranteTable.takeawayEnabled,
       }).from(RestauranteTable).where(eq(RestauranteTable.id, sala[0].restauranteId!)).limit(1);
 
       if (!restaurante[0]) {
         this.broadcast(mesaId, { type: 'ERROR', payload: { message: 'Restaurante no encontrado.' } });
+        return;
+      }
+      if (checkoutData.tipoPedido === 'delivery' && restaurante[0].deliveryEnabled === false) {
+        this.broadcast(mesaId, { type: 'ERROR', payload: { message: 'El delivery no está disponible en este momento.' } });
+        return;
+      }
+      if (checkoutData.tipoPedido === 'takeaway' && restaurante[0].takeawayEnabled === false) {
+        this.broadcast(mesaId, { type: 'ERROR', payload: { message: 'El retiro en el local no está disponible en este momento.' } });
         return;
       }
 
@@ -1457,6 +1494,23 @@ class WebSocketManager {
           payload: { message: 'Falta dirección de entrega válida.' }
         });
         return;
+      }
+
+      // El envío lo decide el servidor, como el alta individual: con zonas, el precio y la sede de
+      // la zona donde cae la dirección (fuera de toda zona no se toma); con dirección escrita o sin
+      // zonas, el envío fijo del local. Lo que mandó el navegador no cuenta.
+      if (checkoutData.tipoPedido === 'delivery') {
+        const envio = await this.envioDeSala(sala[0].restauranteId!, restaurante[0], checkoutData);
+        if ('error' in envio) {
+          this.broadcast(mesaId, { type: 'ERROR', payload: { message: envio.error } });
+          return;
+        }
+        checkoutData.deliveryFee = envio.deliveryFee;
+        checkoutData.zonaNombre = envio.zonaNombre;
+        checkoutData.sucursalId = envio.sucursalId ?? null;
+      } else {
+        checkoutData.deliveryFee = 0;
+        checkoutData.zonaNombre = null;
       }
 
       // El checkout grupal escribe directamente: comparte la misma barrera que
@@ -1546,20 +1600,7 @@ class WebSocketManager {
             this.broadcast(mesaId, { type: 'ERROR', payload: { message: 'El código de descuento no está vigente.' } });
             return;
           }
-          // El beneficio nunca usa un monto de envío enviado por el navegador.
-          if (cupon.tipo === 'envio_gratis' && checkoutData.tipoPedido === 'delivery') {
-            const zonas = await this.db.select().from(ZonaDeliveryTable).where(and(
-              eq(ZonaDeliveryTable.restauranteId, sala[0].restauranteId!),
-            ));
-            const zona = checkoutData.lat != null && checkoutData.lng != null
-              ? findZoneForPoint({ lat: checkoutData.lat, lng: checkoutData.lng }, zonas) : null;
-            if (zonas.length && checkoutData.lat != null && checkoutData.lng != null && !zona) {
-              this.broadcast(mesaId, { type: 'ERROR', payload: { message: 'La dirección está fuera de la zona de delivery.' } });
-              return;
-            }
-            checkoutData.deliveryFee = Number(zona ? zona.precio : restaurante[0].deliveryFee || 0);
-            total = subtotalItems + checkoutData.deliveryFee;
-          }
+          // El envío ya lo calculó el servidor más arriba (`envioDeSala`).
           const beneficio = calcularBeneficioCupon(cupon, {
             total, tipoPedido: checkoutData.tipoPedido, costoEnvio: checkoutData.deliveryFee,
           });
@@ -1732,6 +1773,7 @@ class WebSocketManager {
 
       const payload = {
         token: sala[0].token,
+        restauranteId: sala[0].restauranteId!,
         pedidoId: pedidoUnificadoId,
         tipoPedido: checkoutData.tipoPedido,
         total: total.toFixed(2),

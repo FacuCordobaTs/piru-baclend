@@ -274,7 +274,7 @@ export function createSitiosRoute(deps: Partial<Dependencias> = {}) {
       status: 'activo',
     }
     await almacen.escribirManifiesto(sitio.slug, manifiesto)
-    marcarPublicado(sitio.slug)
+    marcarPublicado(sitio.slug, sitio.restauranteId)
     await almacen.purgar(sitio.slug)
   }
 

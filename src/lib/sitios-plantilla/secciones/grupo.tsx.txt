@@ -12,8 +12,9 @@ const PASOS = [
 ]
 
 /**
- * Pedir entre varios. El pedido en grupo lo arma Piru: `usePedidoGrupal().abrir()` lleva a crear
- * el link para compartir (en la vista previa del editor no navega).
+ * Pedir entre varios. El pedido en grupo lo arma Piru en esta misma página:
+ * `usePedidoGrupal().abrir()` pide nombre y WhatsApp y da el link para compartir; mientras dura,
+ * el carrito es la parte de cada uno (en la vista previa del editor sólo avisa).
  */
 export function Grupo({ seccion }: PropsSeccion) {
   const p = propsDe<Props>(seccion)

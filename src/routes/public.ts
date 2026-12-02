@@ -43,6 +43,8 @@ import { atribuirPedidoMarketingBestEffort } from '../lib/marketing-atribucion'
 import { aplicarOfertaProducto, ofertaProductoEstaVigente, type OfertaProductoCampana } from '../lib/campana-oferta'
 import { esDiaDeReparto, estadoVentanaZona, horarioValido, puedePedirZonaEspecial } from '../lib/zonas-especiales'
 import { crearLimitador } from '../lib/carrito-publico'
+import { restauranteDeOrigenPaginas } from '../lib/sitios-publicados'
+import { leerOpcionesCarta, resolverOpcionesItems } from '../lib/opciones-pedido'
 import { geocodificarDireccion } from '../services/geocoding'
 import { elegirDireccion, sugerirDirecciones } from '../services/direcciones'
 
@@ -717,10 +719,31 @@ const createSalaSchema = z.object({
 publicRoute.get('/sala/:token/order-created', async (c) => {
     const token = c.req.param('token')
     const order = wsManager.getSalaOrderFromCache(token)
-    if (!order) {
+    // Un sitio de Páginas sólo ve los pedidos en grupo de su propio local.
+    const restauranteDelSitio = restauranteDeOrigenPaginas(c.req.header('Origin'))
+    if (!order || (restauranteDelSitio && order.restauranteId !== restauranteDelSitio)) {
       return c.json({ success: false, order: null }, 200)
     }
     return c.json({ success: true, order }, 200)
+})
+
+// Lo mínimo para invitar a una sala desde la página de un local (Páginas): de quién es el pedido.
+// No devuelve la carta ni datos del local: el sitio ya los tiene. Para otro local, 404.
+publicRoute.get('/sala/:token/info', async (c) => {
+    const db = drizzle(pool)
+    const token = c.req.param('token')
+    try {
+        const [sala] = await db.select({ nombre: SalaTable.nombre, restauranteId: SalaTable.restauranteId })
+            .from(SalaTable).where(eq(SalaTable.token, token)).limit(1)
+        const restauranteDelSitio = restauranteDeOrigenPaginas(c.req.header('Origin'))
+        if (!sala || (restauranteDelSitio && sala.restauranteId !== restauranteDelSitio)) {
+            return c.json({ success: false, message: 'Sala no encontrada' }, 404)
+        }
+        return c.json({ success: true, data: { nombre: sala.nombre, restauranteId: sala.restauranteId } }, 200)
+    } catch (error) {
+        console.error('Error leyendo sala:', error)
+        return c.json({ success: false, message: 'Error al leer la sala' }, 500)
+    }
 })
 
 // Endpoint para que el cliente se una a una sala (reemplaza /mesa/join/:token para el flujo grupal)
@@ -843,13 +866,18 @@ publicRoute.get('/sala/join/:token', async (c) => {
 publicRoute.post('/sala/create', zValidator('json', createSalaSchema), async (c) => {
     const db = drizzle(pool)
     const { restauranteId, nombreCliente } = c.req.valid('json')
+    // Desde un sitio de Páginas sólo se crean salas de su propio local.
+    const restauranteDelSitio = restauranteDeOrigenPaginas(c.req.header('Origin'))
+    if (restauranteDelSitio && restauranteDelSitio !== restauranteId) {
+        return c.json({ success: false, message: 'No disponible desde este sitio', code: 'sitio_sin_permiso' }, 403)
+    }
 
     try {
         const token = UUID.create().toString()
 
         // Create the sala with the client's name or a default name
         const sala = await db.insert(SalaTable).values({
-            nombre: `Pedido de ${nombreCliente}`,
+            nombre: `Pedido de ${nombreCliente.trim().slice(0, 80)}`,
             restauranteId,
             token
         })
@@ -1101,6 +1129,18 @@ publicRoute.post('/delivery/create', zValidator('json', createDeliverySchema), a
         if (productosRaw.length !== uniqueProductosIds.length) {
             return c.json({ message: 'Algunos productos no fueron encontrados', success: false }, 400)
         }
+
+        // Extras e ingredientes contra la carta: el nombre y el precio de cada extra salen de la
+        // base, nunca del request (lib/opciones-pedido.ts). Desde acá, `items` ya está normalizado.
+        const opcionesItems = resolverOpcionesItems(
+            items,
+            await leerOpcionesCarta(db, restauranteId, uniqueProductosIds),
+            new Map(productosRaw.map(p => [p.id, p.nombre])),
+        )
+        if (!opcionesItems.ok) {
+            return c.json({ message: opcionesItems.error, success: false }, 400)
+        }
+        items.forEach((item, i) => Object.assign(item, opcionesItems.opciones[i]))
 
         const productosMap = new Map(productosRaw.map(p => [p.id, { producto: p, puntos: puntosMap.get(p.id) ?? null }]))
         const marketingCampanaId = await resolverCampanaPedidoExplicita(db, restauranteId, campanaId, campaniaSlug)
@@ -1807,6 +1847,18 @@ publicRoute.post('/takeaway/create', zValidator('json', createTakeawaySchema), a
         if (productosRaw.length !== uniqueProductosIds.length) {
             return c.json({ message: 'Algunos productos no fueron encontrados', success: false }, 400)
         }
+
+        // Extras e ingredientes contra la carta: el nombre y el precio de cada extra salen de la
+        // base, nunca del request (lib/opciones-pedido.ts). Desde acá, `items` ya está normalizado.
+        const opcionesItems = resolverOpcionesItems(
+            items,
+            await leerOpcionesCarta(db, restauranteId, uniqueProductosIds),
+            new Map(productosRaw.map(p => [p.id, p.nombre])),
+        )
+        if (!opcionesItems.ok) {
+            return c.json({ message: opcionesItems.error, success: false }, 400)
+        }
+        items.forEach((item, i) => Object.assign(item, opcionesItems.opciones[i]))
 
         const productosMap = new Map(productosRaw.map(p => [p.id, { producto: p, puntos: puntosMap.get(p.id) ?? null }]))
         const marketingCampanaId = await resolverCampanaPedidoExplicita(db, restauranteId, campanaId, campaniaSlug)

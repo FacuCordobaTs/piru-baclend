@@ -66,7 +66,7 @@ import { MODULE_KEYS, tieneModuloActivo } from './lib/modulos';
 import { serveStatic } from 'hono/bun';
 import { readFileSync } from 'node:fs';
 import { publicStoreApiPath, publicStoreOrigin, storeSlugFromHostname } from './lib/public-store-origin';
-import { esSitioDePaginas, iniciarCacheSitios, paginasApiPath } from './lib/sitios-publicados';
+import { esSitioDePaginas, iniciarCacheSitios, paginasApiPath, restauranteDeOrigenPaginas } from './lib/sitios-publicados';
 import { sitiosRoute } from './routes/sitios';
 import { carritosPublicosRoute, limpiarCarritosVencidos } from './routes/carritos-publicos';
 
@@ -511,6 +511,9 @@ app.get(
   upgradeWebSocket(async (c: any) => {
     const db = drizzle(pool);
     const qrToken = c.req.param('qrToken');
+    // Un sitio de Páginas (pedido en grupo en la misma página) sólo entra a las salas de su local:
+    // nunca a una mesa ni a la sala de otro local.
+    const restauranteDelSitio = restauranteDeOrigenPaginas(c.req.header('Origin'));
 
     // Buscar mesa y pedido antes de establecer la conexión
     let mesaId: number | null = null;
@@ -518,7 +521,7 @@ app.get(
     let isSalaConnection = false;
 
     try {
-      let mesa = await db.select()
+      let mesa = restauranteDelSitio ? [] : await db.select()
         .from(MesaTable)
         .where(eq(MesaTable.qrToken, qrToken))
         .limit(1);
@@ -528,6 +531,9 @@ app.get(
         const sala = await db.select().from(SalaTable).where(eq(SalaTable.token, qrToken)).limit(1);
         if (!sala || sala.length === 0) {
           throw new Error('Mesa o Sala no encontrada');
+        }
+        if (restauranteDelSitio && sala[0].restauranteId !== restauranteDelSitio) {
+          throw new Error('La sala no es de este sitio');
         }
         // Sala: use offset ID, pedidoId = 0 (items stored in-memory)
         isSalaConnection = true;
@@ -700,7 +706,7 @@ app.get(
 
             case 'AGREGAR_ITEM':
               console.log(`➕ Agregando item - Cliente: ${data.payload.clienteNombre}`);
-              await wsManager.agregarItem(currentPedidoId, currentMesaId, data.payload);
+              await wsManager.agregarItem(currentPedidoId, currentMesaId, data.payload, ws);
               break;
 
             case 'ELIMINAR_ITEM':
