@@ -123,6 +123,41 @@ function resumirProducto(p: Record<string, unknown>) {
   }
 }
 
+/** Los orígenes de las fotos de Piru (el bucket público de R2): los mismos que deja la CSP de los sitios. */
+function origenesImagenes(): string[] {
+  const origenes = new Set(['https://images.piru.app'])
+  const r2 = process.env.R2_PUBLIC_URL?.replace(/\/$/, '')
+  if (r2?.startsWith('https://')) origenes.add(r2)
+  return [...origenes]
+}
+
+const escaparRegex = (texto: string) => texto.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+
+/**
+ * Todas las fotos de Piru que la página puede usar, con qué es cada una: logos, fotos de los platos
+ * y las que ya aparecen en `contenido.ts` o en el código. Así la IA las usa tal cual en vez de
+ * inventar URLs o pedir que se suban de nuevo.
+ */
+export function imagenesDeGuia(datos: Pick<DatosGuia, 'restaurante' | 'productos' | 'contenido' | 'archivos'>): { url: string; que: string }[] {
+  const origenes = origenesImagenes()
+  const dePiru = (v: unknown): v is string => typeof v === 'string' && origenes.some((o) => v.startsWith(`${o}/`))
+  const lista = new Map<string, string>()
+  const sumar = (url: unknown, que: string) => {
+    if (dePiru(url) && !lista.has(url)) lista.set(url, que)
+  }
+  sumar(datos.restaurante.imagenUrl, 'Logo del local')
+  sumar(datos.restaurante.imagenLightUrl, 'Logo del local, versión clara (para fondos oscuros)')
+  for (const p of datos.productos) {
+    const nombre = typeof p.nombre === 'string' ? p.nombre : `producto ${p.id}`
+    sumar(p.imagenUrl, `Foto de «${nombre}» (producto ${p.id})`)
+    if (Array.isArray(p.imagenesExtra)) p.imagenesExtra.forEach((u, i) => sumar(u, `Foto extra ${i + 1} de «${nombre}» (producto ${p.id})`))
+  }
+  const enTexto = new RegExp(`(?:${origenes.map(escaparRegex).join('|')})/[^\\s"'\`)<>\\]]+`, 'g')
+  for (const url of datos.contenido.match(enTexto) ?? []) sumar(url, 'Usada en contenido.ts')
+  for (const [path, codigo] of Object.entries(datos.archivos ?? {})) for (const url of codigo.match(enTexto) ?? []) sumar(url, `Usada en ${path}`)
+  return [...lista].map(([url, que]) => ({ url, que }))
+}
+
 export function generarGuia(datos: DatosGuia): string {
   const local = Object.fromEntries(CAMPOS_LOCAL.filter((c) => datos.restaurante[c] !== undefined).map((c) => [c, datos.restaurante[c]]))
   const extensionesAsset = Object.keys(TIPOS_ASSET).join(', ')
@@ -134,6 +169,10 @@ export function generarGuia(datos: DatosGuia): string {
     .sort(([a], [b]) => orden(a) - orden(b) || a.localeCompare(b))
     .map(([path, texto]) => `\`${path}\`:\n\n\`\`\`\`${lenguaje(path)}\n${texto.trim()}\n\`\`\`\``)
     .join('\n\n')
+  const imagenes = imagenesDeGuia({ ...datos, archivos: proyecto })
+  const listaImagenes = imagenes.length
+    ? imagenes.map((i) => `- ${i.que}: ${i.url}`).join('\n')
+    : '- Todavía no hay fotos del local en Piru.'
   return `# Página de ${datos.nombre} en Piru — guía para Claude
 
 Sos diseñador web. Trabajás sobre la tienda online de **${datos.nombre}**, que se publica en \`https://${datos.username}.piru.app\`. Usá solo \`@piru/tienda\`, \`react\`, \`motion/react\` y \`lucide-react\`. No reimplementes checkout, pagos, pedidos ni analytics: el checkout es \`<PiruCheckout />\` del runtime y los pagos los hace Piru. Contemplá los estados de la sección 4. Usá HTML semántico, foco visible, buen contraste y respetá \`prefers-reduced-motion\`. El dueño sigue editando la página con el editor visual de Páginas: **respetá la sección 1.1** o el editor no la va a poder abrir.
@@ -183,7 +222,7 @@ Los datos y las reglas (precios, descuentos, horarios, disponibilidad) vienen de
 - \`useHorarios()\` → \`{ abierto, texto, turnos, … }\`. \`texto\` ya viene armado ("Abierto · hasta las 23:45").
 - \`useCampana()\` → la campaña cuando se entra por un link de promo (\`/c/:slug\`), o \`null\`.
 - \`useNavegacionCarta(secciones.length)\` → categoría activa y \`ir(i)\` para un índice de categorías.
-- \`usePedidoGrupal()\` → \`{ disponible, abrir() }\`: "pedir entre varios". \`abrir()\` lleva al armado del pedido en grupo de Piru (el link para compartir); en la vista previa no navega.
+- \`usePedidoGrupal()\` → \`{ disponible, activo, personas, abrir() }\`: "pedir entre varios", **en esta misma página**. \`abrir()\` crea el pedido en grupo (Piru pide nombre y WhatsApp y da el link para compartir, que es esta URL con \`?grupo=…\`); en la vista previa y en la demo sólo avisa. Mientras \`activo\` es \`true\`, \`useCarrito()\` es la parte de cada persona (agregar, cambiar y sacar funcionan igual) y \`checkout()\` abre el pedido de todos; quien finaliza completa el \`<PiruCheckout />\` y el resto confirma su parte. No hace falta dibujar nada más: Piru pone el panel del grupo y un indicador flotante.
 - \`usePuntos()\` → el club de puntos: \`{ habilitado, reglas, saldo, disponibles, enPedido, consultando, identificar(), olvidar() }\`. \`saldo\` es \`null\` hasta que el cliente se identifica: \`identificar()\` abre la hoja "Mis puntos" de Piru, donde pone su celular (el celular nunca llega al sitio). Mostrá "Ver mis puntos" o "Tenés N pts" con eso.
 - **Canjear con puntos, sin salir de la página.** \`producto.canjeable\` dice si se canjea y \`producto.puntosCanje(varianteId?)\` cuánto cuesta (cada variante puede tener su costo; sin variante, el más barato). \`producto.canjear()\` abre la hoja de Piru en modo canje. Si dibujás tu propio detalle, sumalo con \`useCarrito().add({ productoId, varianteId, ingredientesExcluidos, nota, canje: true })\` (sin extras pagos): sin identificarse devuelve \`reason: "identificar"\` y Piru pide el celular y suma el canje solo; si no alcanzan, \`reason: "sin-puntos"\`. En el carrito la línea viene con \`canje: true\` y \`puntos\` (mostrá "N pts" en vez de $0) y \`carrito.puntos\` suma los canjes. El checkout valida el saldo y el backend lo vuelve a validar. Nunca mandes a otra página para canjear.
 - \`formatPesos(n)\` → "$2.000". \`PiruCanjes\` → bloque opcional con los productos sólo de canje, que se suman con un toque.
@@ -299,6 +338,12 @@ El contenido y los recursos visuales de esta página están en \`contenido.ts\` 
 
 Assets ya subidos: ${datos.assets.length ? datos.assets.map((a) => `\`${a}\``).join(', ') : 'ninguno todavía'}.
 
+### Fotos del local (images.piru.app)
+
+Estas son las fotos que el local ya tiene en Piru. Usalas tal cual, como \`src\` de un \`<img>\` o en las props de \`CONTENIDO\` (\`medio\`, \`foto\`, \`fotos\`): la CSP del sitio permite images.piru.app. Las fotos de los platos también llegan en vivo por el SDK (\`producto.fotos\`), así que en la carta preferí esas; no inventes URLs ni uses fotos de otros sitios.
+
+${listaImagenes}
+
 \`\`\`json
 ${JSON.stringify({ local, horarios: datos.horarios, productos: datos.productos.map(resumirProducto) }, null, 2)}
 \`\`\`
@@ -328,6 +373,6 @@ Una o dos frases para el dueño, en castellano simple: qué cambiaste y dónde.
 - \`piru:archivo RUTA\` lleva cada archivo **completo**, con su ruta relativa al proyecto.
 - \`piru:borrar RUTA\` borra un archivo (no se puede borrar \`page.tsx\`).
 
-El dueño lo sube en Páginas: en el editor visual, con «Pedile un cambio» → «Subí lo que te devolvió», o en el editor de código con «Subir». Antes de aplicarlo se revisa con las reglas del build y de la sección 1.1, y se ve en la vista previa antes de publicar. También se acepta un \`.zip\` con la estructura de la sección 1.
+El dueño lo sube en Páginas: en el editor visual, con «Pedile un cambio» → «Subí lo que te devolvió», o en el editor de código con «Diseñar con IA» → «Subí lo que te devolvió». Antes de aplicarlo se revisa con las reglas del build y de la sección 1.1, y se ve en la vista previa antes de publicar. También se acepta un \`.zip\` con la estructura de la sección 1.
 `
 }

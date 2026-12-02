@@ -4,7 +4,7 @@ import { chequearAst } from './sitios-ast'
 import { armarCss, construirSitio } from './sitios-build'
 import { validarBorrador, resolverRelativo, pathValido, importPermitido, PAQUETES_RUNTIME, PAQUETES_EMBEBIDOS, EXTENSIONES_CODIGO, TIPOS_ASSET } from './sitios-reglas'
 import { slugDisponible, SLUGS_REGISTRADOS } from './sitios-slugs'
-import { esSitioDePaginas, fijarPublicados, paginasApiPath } from './sitios-publicados'
+import { esSitioDePaginas, fijarPublicados, paginasApiPath, restauranteDeOrigenPaginas } from './sitios-publicados'
 import { sitiosPuede, puedeSocketAdmin } from './sesiones-app'
 import { CONTENIDO_INICIAL, PLANTILLA_INICIAL, SECCIONES_PLANTILLA, archivoFuentes, plantillaInicial } from './sitios-plantilla'
 import { marcaPorDefecto, normalizarContenidoSitio, normalizarFuentesPropias, normalizarSecciones, seccionesIniciales } from './sitios-contenido'
@@ -246,11 +246,22 @@ describe('slugs y orígenes de Páginas', () => {
       '/api/public/delivery/create',
       '/api/public/takeaway/create',
       '/api/mp/crear-preferencia-externo',
+      // Pedido en grupo en la misma página.
+      '/api/public/sala/create',
+      '/api/public/sala/0b7f1c2e-9a3d-4c5b-8e6f-1a2b3c4d5e6f/info',
+      '/api/public/sala/0B7F1C2E-9A3D-4C5B-8E6F-1A2B3C4D5E6F/order-created',
+      '/ws/0b7f1c2e-9a3d-4c5b-8e6f-1a2b3c4d5e6f',
     ])
       expect(paginasApiPath(p)).toBe(true)
     for (const p of [
       '/api/mp/process-brick',
-      '/api/public/sala/create',
+      '/api/public/sala/join/0b7f1c2e-9a3d-4c5b-8e6f-1a2b3c4d5e6f',
+      '/api/public/sala/no-es-uuid/info',
+      '/ws/admin',
+      '/ws/mozos',
+      '/ws/tracking/42/3424',
+      '/ws/public/delivery/7',
+      '/ws/mesa-qr-token',
       '/api/public/restaurante/42/mis-pedidos/3424',
       '/api/public/pedido-info/7',
       '/api/restaurante/profile',
@@ -260,6 +271,18 @@ describe('slugs y orígenes de Páginas', () => {
     expect(esSitioDePaginas('bronx')).toBe(true)
     expect(esSitioDePaginas('otra')).toBe(false)
     fijarPublicados([])
+  })
+
+  test('un sitio de Páginas sólo toca las salas de su propio local', () => {
+    fijarPublicados([['bronx', 42]])
+    expect(restauranteDeOrigenPaginas('https://bronx.piru.app')).toBe(42)
+    // Tiendas que no son Páginas, my.piru.app, sin Origin u orígenes ajenos: sin restricción extra.
+    expect(restauranteDeOrigenPaginas('https://otra.piru.app')).toBeNull()
+    expect(restauranteDeOrigenPaginas('https://my.piru.app')).toBeNull()
+    expect(restauranteDeOrigenPaginas(undefined)).toBeNull()
+    expect(restauranteDeOrigenPaginas('https://bronx.piru.app.evil.com')).toBeNull()
+    fijarPublicados([])
+    expect(restauranteDeOrigenPaginas('https://bronx.piru.app')).toBeNull()
   })
 
   test('la vuelta de Mercado Pago de un sitio de Páginas es my.piru.app', () => {
@@ -368,6 +391,26 @@ describe('guía para Claude', () => {
     expect(md).toContain('assets/logo.png')
     expect(md).not.toContain('clave-ultra-privada')
     expect(md).not.toContain('transferenciaAlias')
+  })
+
+  test('lista las fotos de images.piru.app con qué es cada una', () => {
+    const md = generarGuia({
+      nombre: 'Bronx',
+      username: 'bronx',
+      restaurante: { nombre: 'Bronx', imagenUrl: 'https://images.piru.app/tiendas/1/logo.png', imagenLightUrl: 'https://otro.sitio/logo.png' },
+      productos: [{ id: 7, nombre: 'Doble cheddar', imagenUrl: 'https://images.piru.app/doble.jpeg', imagenesExtra: ['https://images.piru.app/doble-2.jpeg'] }],
+      horarios: [],
+      assets: [],
+      contenido: 'export const CONTENIDO = /* piru:contenido */ {"portada":"https://images.piru.app/tiendas/1/portada.webp"} /* /piru:contenido */',
+      archivos: { 'page.tsx': 'const f = "https://images.piru.app/tiendas/1/fondo.png"', 'contenido.ts': '' },
+    })
+    expect(md).toContain('### Fotos del local (images.piru.app)')
+    expect(md).toContain('- Logo del local: https://images.piru.app/tiendas/1/logo.png')
+    expect(md).toContain('- Foto de «Doble cheddar» (producto 7): https://images.piru.app/doble.jpeg')
+    expect(md).toContain('- Foto extra 1 de «Doble cheddar» (producto 7): https://images.piru.app/doble-2.jpeg')
+    expect(md).toContain('- Usada en contenido.ts: https://images.piru.app/tiendas/1/portada.webp')
+    expect(md).toContain('- Usada en page.tsx: https://images.piru.app/tiendas/1/fondo.png')
+    expect(md).not.toContain('- Logo del local, versión clara')
   })
 })
 
