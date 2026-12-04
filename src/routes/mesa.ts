@@ -76,6 +76,7 @@ const mesaRoute = new Hono()
       colorSecundario: RestauranteTable.colorSecundario,
       usarColorUnico: RestauranteTable.usarColorUnico,
       direccionSoloTexto: RestauranteTable.direccionSoloTexto,
+      envioCobraCadeteria: RestauranteTable.envioCobraCadeteria,
     }).from(RestauranteTable).where(eq(RestauranteTable.id, mesa[0].restauranteId!)).limit(1)
 
     let ultimoPedido = await db.select().

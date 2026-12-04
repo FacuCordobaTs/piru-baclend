@@ -105,4 +105,9 @@ describe('envío del pedido en grupo (sala)', () => {
     expect(decidirEnvioSala(local, [], { lat: -31.05, lng: -60.95 })).toEqual({ tipo: 'fijo', deliveryFee: 2500 })
     expect(decidirEnvioSala({ direccionSoloTexto: false, deliveryFee: null }, zonas, { lat: null, lng: null })).toEqual({ tipo: 'fijo', deliveryFee: 0 })
   })
+
+  test('si el envío lo cobra la cadetería, la tienda no cobra envío aunque haya zonas o costo fijo', () => {
+    expect(decidirEnvioSala({ ...local, envioCobraCadeteria: true }, zonas, { lat: -31.05, lng: -60.95 })).toEqual({ tipo: 'fijo', deliveryFee: 0 })
+    expect(decidirEnvioSala({ ...local, envioCobraCadeteria: true }, zonas, { lat: -32, lng: -60.95 })).toEqual({ tipo: 'fijo', deliveryFee: 0 })
+  })
 })

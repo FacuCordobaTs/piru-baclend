@@ -225,13 +225,15 @@ export type DecisionEnvio =
  * Cuánto cuesta el envío de un pedido de sala, con las reglas del alta individual
  * (`POST /public/delivery/create`): con zonas y coordenadas, la zona donde cae la dirección (fuera
  * de todas no se toma); con «mismo precio para todos» (`direccionSoloTexto`), sin zonas o sin
- * coordenadas, el envío fijo del local. Nunca el monto que manda el navegador.
+ * coordenadas, el envío fijo del local; si el envío lo cobra la cadetería (`envioCobraCadeteria`), $0.
+ * Nunca el monto que manda el navegador.
  */
 export function decidirEnvioSala(
-  restaurante: { direccionSoloTexto: boolean | null; deliveryFee: string | number | null },
+  restaurante: { direccionSoloTexto: boolean | null; deliveryFee: string | number | null; envioCobraCadeteria?: boolean | null },
   zonas: ZonaEnvio[],
   punto: { lat: number | null | undefined; lng: number | null | undefined },
 ): DecisionEnvio {
+  if (restaurante.envioCobraCadeteria) return { tipo: 'fijo', deliveryFee: 0 }
   const fijo: DecisionEnvio = { tipo: 'fijo', deliveryFee: Math.max(0, numero(restaurante.deliveryFee)) }
   if (restaurante.direccionSoloTexto || punto.lat == null || punto.lng == null || zonas.length === 0) return fijo
   const zona = findZoneForPoint({ lat: punto.lat, lng: punto.lng }, zonas as Array<ZonaEnvio & { poligono: any }>)

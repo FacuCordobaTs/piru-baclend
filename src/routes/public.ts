@@ -348,6 +348,7 @@ const obtenerRestaurantePublico = async (c: Context) => {
             orderGroupEnabled: RestauranteTable.orderGroupEnabled,
             deliveryEnabled: RestauranteTable.deliveryEnabled,
             direccionSoloTexto: RestauranteTable.direccionSoloTexto,
+            envioCobraCadeteria: RestauranteTable.envioCobraCadeteria,
             takeawayEnabled: RestauranteTable.takeawayEnabled,
             comprobantesWhatsapp: RestauranteTable.comprobantesWhatsapp,
             notificarClientesWhatsapp: RestauranteTable.notificarClientesWhatsapp,
@@ -771,6 +772,7 @@ publicRoute.get('/sala/join/:token', async (c) => {
             mpPublicKey: RestauranteTable.mpPublicKey,
             telefono: RestauranteTable.telefono,
             comprobantesWhatsapp: RestauranteTable.comprobantesWhatsapp,
+            envioCobraCadeteria: RestauranteTable.envioCobraCadeteria,
         }).from(RestauranteTable).where(eq(RestauranteTable.id, sala[0].restauranteId!)).limit(1)
 
         if (!restaurante[0]) {
@@ -1032,6 +1034,7 @@ publicRoute.post('/delivery/create', zValidator('json', createDeliverySchema), a
         const [deliveryCheck] = await db.select({
             deliveryEnabled: RestauranteTable.deliveryEnabled,
             direccionSoloTexto: RestauranteTable.direccionSoloTexto,
+            envioCobraCadeteria: RestauranteTable.envioCobraCadeteria,
         })
             .from(RestauranteTable).where(eq(RestauranteTable.id, restauranteId)).limit(1)
         if (deliveryCheck && deliveryCheck.deliveryEnabled === false) {
@@ -1094,7 +1097,7 @@ publicRoute.post('/delivery/create', zValidator('json', createDeliverySchema), a
             }
             zonaEspecialSeleccionada = zona
         } else {
-            if (deliveryCheck && !deliveryCheck.direccionSoloTexto && (lat === undefined || lng === undefined)) {
+            if (deliveryCheck && !deliveryCheck.direccionSoloTexto && !deliveryCheck.envioCobraCadeteria && (lat === undefined || lng === undefined)) {
                 return c.json({ message: 'Seleccioná una dirección válida de Google Maps', success: false }, 400)
             }
             if (!direccion || direccion.trim().length < 5) {
@@ -1268,7 +1271,9 @@ publicRoute.post('/delivery/create', zValidator('json', createDeliverySchema), a
                 .where(eq(ZonaDeliveryTable.restauranteId, restauranteId))
 
             // Con dirección escrita (envío fijo) las zonas guardadas no cuentan: se cobra el costo fijo.
-            const usaZonas = !deliveryCheck?.direccionSoloTexto
+            // Si el envío lo cobra la cadetería, la tienda no cobra nada (ni zonas ni costo fijo).
+            const cobraCadeteria = deliveryCheck?.envioCobraCadeteria === true
+            const usaZonas = !deliveryCheck?.direccionSoloTexto && !cobraCadeteria
             if (usaZonas && zonasDelivery.length > 0 && lat !== undefined && lng !== undefined) {
                 // Hay zonas configuradas → validar que el punto caiga en alguna
                 const zonaMatch = findZoneForPoint({ lat, lng }, zonasDelivery)
@@ -1299,7 +1304,7 @@ publicRoute.post('/delivery/create', zValidator('json', createDeliverySchema), a
                 deliveryFeeAplicado = parseFloat(zonaMatch.precio)
                 zonaNombre = zonaMatch.nombre
                 pedidoSucursalId = zonaMatch.sucursalId ?? null
-            } else if (resRestaurante.length > 0 && resRestaurante[0].deliveryFee) {
+            } else if (!cobraCadeteria && resRestaurante.length > 0 && resRestaurante[0].deliveryFee) {
                 // Fallback: usar deliveryFee global del restaurante
                 deliveryFeeAplicado = parseFloat(resRestaurante[0].deliveryFee)
             }
@@ -2930,6 +2935,7 @@ publicRoute.get('/pedido-info/:id', async (c) => {
             direccion: RestauranteTable.direccion,
             telefono: RestauranteTable.telefono,
             deliveryFee: RestauranteTable.deliveryFee,
+            envioCobraCadeteria: RestauranteTable.envioCobraCadeteria,
             transferenciaAlias: RestauranteTable.transferenciaAlias,
             mpConnected: RestauranteTable.mpConnected,
             mpPublicKey: RestauranteTable.mpPublicKey,

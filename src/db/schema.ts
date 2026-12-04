@@ -105,6 +105,9 @@ export const restaurante = mysqlTable("restaurante", {
   // Por defecto el checkout valida la ubicación con Google Maps. Algunos locales
   // prefieren recibir la dirección escrita y resolver la zona manualmente.
   direccionSoloTexto: boolean("direccion_solo_texto").default(false).notNull(),
+  // El envío lo cobra una cadetería externa directamente al cliente: la tienda no suma envío
+  // al total y muestra "Lo cobra el cadete" en vez de "Gratis". Va siempre con dirección escrita.
+  envioCobraCadeteria: boolean("envio_cobra_cadeteria").default(false).notNull(),
   takeawayEnabled: boolean("takeaway_enabled").default(true).notNull(),
   // Rapiboy - integración logística delivery
   rapiboyToken: varchar("rapiboy_token", { length: 512 }),

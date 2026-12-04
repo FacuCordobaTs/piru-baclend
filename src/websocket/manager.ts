@@ -1379,10 +1379,10 @@ class WebSocketManager {
    */
   private async envioDeSala(
     restauranteId: number,
-    restaurante: { direccionSoloTexto: boolean | null; deliveryFee: string | null },
+    restaurante: { direccionSoloTexto: boolean | null; deliveryFee: string | null; envioCobraCadeteria: boolean | null },
     checkoutData: { lat: number | null; lng: number | null },
   ): Promise<{ deliveryFee: number; zonaNombre: string | null; sucursalId?: number | null } | { error: string }> {
-    const usaZonas = !restaurante.direccionSoloTexto && checkoutData.lat != null && checkoutData.lng != null;
+    const usaZonas = !restaurante.direccionSoloTexto && !restaurante.envioCobraCadeteria && checkoutData.lat != null && checkoutData.lng != null;
     const zonas = usaZonas
       ? await this.db.select().from(ZonaDeliveryTable).where(eq(ZonaDeliveryTable.restauranteId, restauranteId))
       : [];
@@ -1470,6 +1470,7 @@ class WebSocketManager {
         cucuruCollectorId: RestauranteTable.cucuruCollectorId,
         cucuruConfigurado: RestauranteTable.cucuruConfigurado,
         direccionSoloTexto: RestauranteTable.direccionSoloTexto,
+        envioCobraCadeteria: RestauranteTable.envioCobraCadeteria,
         deliveryFee: RestauranteTable.deliveryFee,
         deliveryEnabled: RestauranteTable.deliveryEnabled,
         takeawayEnabled: RestauranteTable.takeawayEnabled,
@@ -1488,7 +1489,7 @@ class WebSocketManager {
         return;
       }
 
-      if (checkoutData.tipoPedido === 'delivery' && !restaurante[0].direccionSoloTexto && (checkoutData.lat == null || checkoutData.lng == null)) {
+      if (checkoutData.tipoPedido === 'delivery' && !restaurante[0].direccionSoloTexto && !restaurante[0].envioCobraCadeteria && (checkoutData.lat == null || checkoutData.lng == null)) {
         this.broadcast(mesaId, {
           type: 'ERROR',
           payload: { message: 'Falta dirección de entrega válida.' }
