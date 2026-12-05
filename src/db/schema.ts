@@ -108,6 +108,11 @@ export const restaurante = mysqlTable("restaurante", {
   // El envío lo cobra una cadetería externa directamente al cliente: la tienda no suma envío
   // al total y muestra "Lo cobra el cadete" en vez de "Gratis". Va siempre con dirección escrita.
   envioCobraCadeteria: boolean("envio_cobra_cadeteria").default(false).notNull(),
+  // «Coordinar el envío»: una dirección fuera de todas las zonas pero a menos de
+  // `envioCoordinarRadioKm` del local se acepta con envío $0 y el precio se acuerda por
+  // WhatsApp (lib/envio-coordinar.ts). Apagado por defecto.
+  envioCoordinarFueraZona: boolean("envio_coordinar_fuera_zona").default(false).notNull(),
+  envioCoordinarRadioKm: int("envio_coordinar_radio_km").default(15).notNull(),
   takeawayEnabled: boolean("takeaway_enabled").default(true).notNull(),
   // Rapiboy - integración logística delivery
   rapiboyToken: varchar("rapiboy_token", { length: 512 }),
@@ -431,6 +436,9 @@ export const pedidoUnificado = mysqlTable("pedido_unificado", {
   // Zona especial elegida en el checkout (country/barrio cerrado). Cuando existe,
   // `direccion` guarda el nombre de la zona y el fee sale de `zona_especial.precio`.
   zonaEspecialId: int("zona_especial_id").references(() => zonaEspecial.id, { onDelete: "set null" }),
+  // Delivery fuera de las zonas con «Coordinar el envío»: el envío no se cobró y el local
+  // acuerda el precio con el cliente por WhatsApp.
+  envioACoordinar: boolean("envio_a_coordinar").default(false).notNull(),
 
   // Pedido grupal: items con clienteNombre individual (flujo sala/grupo)
   grupal: boolean("grupal").default(false).notNull(),

@@ -94,6 +94,8 @@ export const PEDIDO_LIST_PROJECTION = {
   latitud: PedidoUnificadoTable.latitud,
   longitud: PedidoUnificadoTable.longitud,
   deliveryFee: PedidoUnificadoTable.deliveryFee,
+  // Delivery fuera de las zonas: el local acuerda el precio del envío por WhatsApp.
+  envioACoordinar: PedidoUnificadoTable.envioACoordinar,
   repartidorId: PedidoUnificadoTable.repartidorId,
   repartidorNombre: RepartidorTable.nombre,
   grupal: PedidoUnificadoTable.grupal,

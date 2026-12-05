@@ -42,6 +42,7 @@ import { salirDeColaPorPedido } from '../lib/motor-recompra'
 import { atribuirPedidoMarketingBestEffort } from '../lib/marketing-atribucion'
 import { aplicarOfertaProducto, ofertaProductoEstaVigente, type OfertaProductoCampana } from '../lib/campana-oferta'
 import { esDiaDeReparto, estadoVentanaZona, horarioValido, puedePedirZonaEspecial } from '../lib/zonas-especiales'
+import { puedeCoordinarEnvio, ZONA_NOMBRE_COORDINAR } from '../lib/envio-coordinar'
 import { crearLimitador } from '../lib/carrito-publico'
 import { restauranteDeOrigenPaginas } from '../lib/sitios-publicados'
 import { leerOpcionesCarta, resolverOpcionesItems } from '../lib/opciones-pedido'
@@ -349,6 +350,7 @@ const obtenerRestaurantePublico = async (c: Context) => {
             deliveryEnabled: RestauranteTable.deliveryEnabled,
             direccionSoloTexto: RestauranteTable.direccionSoloTexto,
             envioCobraCadeteria: RestauranteTable.envioCobraCadeteria,
+            envioCoordinarFueraZona: RestauranteTable.envioCoordinarFueraZona,
             takeawayEnabled: RestauranteTable.takeawayEnabled,
             comprobantesWhatsapp: RestauranteTable.comprobantesWhatsapp,
             notificarClientesWhatsapp: RestauranteTable.notificarClientesWhatsapp,
@@ -1035,6 +1037,10 @@ publicRoute.post('/delivery/create', zValidator('json', createDeliverySchema), a
             deliveryEnabled: RestauranteTable.deliveryEnabled,
             direccionSoloTexto: RestauranteTable.direccionSoloTexto,
             envioCobraCadeteria: RestauranteTable.envioCobraCadeteria,
+            envioCoordinarFueraZona: RestauranteTable.envioCoordinarFueraZona,
+            envioCoordinarRadioKm: RestauranteTable.envioCoordinarRadioKm,
+            direccionLat: RestauranteTable.direccionLat,
+            direccionLng: RestauranteTable.direccionLng,
         })
             .from(RestauranteTable).where(eq(RestauranteTable.id, restauranteId)).limit(1)
         if (deliveryCheck && deliveryCheck.deliveryEnabled === false) {
@@ -1253,6 +1259,8 @@ publicRoute.post('/delivery/create', zValidator('json', createDeliverySchema), a
         let deliveryFeeAplicado = 0
         let zonaNombre: string | null = null
         let pedidoSucursalId: number | null = null
+        // Fuera de todas las zonas pero en la ciudad, con «Coordinar el envío» prendido.
+        let envioACoordinar = false
         // Con zona especial no hay polígono ni dirección: la entrega es en la
         // puerta del country y el nombre de la zona ocupa el lugar de la dirección.
         const direccionEntrega = zonaEspecialSeleccionada
@@ -1278,32 +1286,37 @@ publicRoute.post('/delivery/create', zValidator('json', createDeliverySchema), a
                 // Hay zonas configuradas → validar que el punto caiga en alguna
                 const zonaMatch = findZoneForPoint({ lat, lng }, zonasDelivery)
 
-                if (!zonaMatch) {
+                if (!zonaMatch && puedeCoordinarEnvio(deliveryCheck, { lat, lng })) {
+                    // El envío no se cobra acá: el local acuerda el precio por WhatsApp.
+                    envioACoordinar = true
+                    deliveryFeeAplicado = 0
+                    zonaNombre = ZONA_NOMBRE_COORDINAR
+                } else if (!zonaMatch) {
                     return c.json({
                         message: 'Lo sentimos, tu ubicación está fuera de nuestra área de delivery.',
                         success: false,
                         code: 'FUERA_DE_ZONA'
                     }, 400)
-                }
-
-                if (zonaMatch.sucursalId) {
-                    const [sc] = await db
-                        .select({ activo: SucursalTable.activo })
-                        .from(SucursalTable)
-                        .where(and(eq(SucursalTable.id, zonaMatch.sucursalId), sucursalPublica(restauranteId)))
-                        .limit(1)
-                    if (!sc || !sc.activo) {
-                        return c.json({
-                            message: 'El local de esta zona no está disponible en este momento.',
-                            success: false,
-                            code: 'FUERA_DE_ZONA'
-                        }, 400)
+                } else {
+                    if (zonaMatch.sucursalId) {
+                        const [sc] = await db
+                            .select({ activo: SucursalTable.activo })
+                            .from(SucursalTable)
+                            .where(and(eq(SucursalTable.id, zonaMatch.sucursalId), sucursalPublica(restauranteId)))
+                            .limit(1)
+                        if (!sc || !sc.activo) {
+                            return c.json({
+                                message: 'El local de esta zona no está disponible en este momento.',
+                                success: false,
+                                code: 'FUERA_DE_ZONA'
+                            }, 400)
+                        }
                     }
-                }
 
-                deliveryFeeAplicado = parseFloat(zonaMatch.precio)
-                zonaNombre = zonaMatch.nombre
-                pedidoSucursalId = zonaMatch.sucursalId ?? null
+                    deliveryFeeAplicado = parseFloat(zonaMatch.precio)
+                    zonaNombre = zonaMatch.nombre
+                    pedidoSucursalId = zonaMatch.sucursalId ?? null
+                }
             } else if (!cobraCadeteria && resRestaurante.length > 0 && resRestaurante[0].deliveryFee) {
                 // Fallback: usar deliveryFee global del restaurante
                 deliveryFeeAplicado = parseFloat(resRestaurante[0].deliveryFee)
@@ -1465,6 +1478,7 @@ publicRoute.post('/delivery/create', zValidator('json', createDeliverySchema), a
             // Aditivo: no se nombra la columna en pedidos normales para que un
             // deploy sin la migración de zonas especiales siga creando pedidos.
             ...(zonaEspecialSeleccionada ? { zonaEspecialId: zonaEspecialSeleccionada.id } : {}),
+            ...(envioACoordinar ? { envioACoordinar: true } : {}),
             latitud: lat !== undefined ? lat.toString() : null,
             longitud: lng !== undefined ? lng.toString() : null,
             nombreCliente: nombreCliente || null,
@@ -1762,6 +1776,7 @@ publicRoute.post('/delivery/create', zValidator('json', createDeliverySchema), a
                 cvuDinamico: cuentaCucuru?.accountNumber || cuentaTalo?.cvu || null,
                 deliveryFee: deliveryFeeAplicado.toFixed(2),
                 zonaNombre,
+                envioACoordinar,
                 sucursalId: pedidoSucursalId,
                 // Campo aditivo para clientes nuevos. Los bundles viejos siguen
                 // usando el WhatsApp general del restaurante.
@@ -2653,6 +2668,23 @@ publicRoute.get('/restaurante/:id/check-zona', async (c) => {
         const zonaMatch = findZoneForPoint({ lat, lng }, zonasDelivery)
 
         if (!zonaMatch) {
+            const [local] = await db.select({
+                envioCoordinarFueraZona: RestauranteTable.envioCoordinarFueraZona,
+                envioCoordinarRadioKm: RestauranteTable.envioCoordinarRadioKm,
+                direccionLat: RestauranteTable.direccionLat,
+                direccionLng: RestauranteTable.direccionLng,
+            }).from(RestauranteTable).where(eq(RestauranteTable.id, restauranteId)).limit(1)
+            if (puedeCoordinarEnvio(local, { lat, lng })) {
+                // Fuera de las zonas pero en la ciudad: se puede pedir y el envío se acuerda por WhatsApp.
+                return c.json({
+                    success: true,
+                    tieneZonas: true,
+                    deliveryFee: '0.00',
+                    zonaNombre: ZONA_NOMBRE_COORDINAR,
+                    envioACoordinar: true,
+                    sucursalId: null,
+                }, 200)
+            }
             return c.json({
                 success: false,
                 code: 'FUERA_DE_ZONA',

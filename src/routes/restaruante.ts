@@ -121,6 +121,8 @@ const updateProfileSchema = z.object({
   direccionLng: z.number().nullable().optional(),
   direccionSoloTexto: z.boolean().optional(),
   envioCobraCadeteria: z.boolean().optional(),
+  envioCoordinarFueraZona: z.boolean().optional(),
+  envioCoordinarRadioKm: z.number().int().min(1).max(60).optional(),
   telefono: z.string().min(1).optional(),
   image: z.string().min(10).optional(), // Base64 de la imagen dark
   imageLight: z.string().min(10).optional(), // Base64 de la imagen light
@@ -407,7 +409,7 @@ restauranteRoute.post('/complete-profile', zValidator('json', completeProfileSch
 restauranteRoute.put('/update', zValidator('json', updateProfileSchema), async (c) => {
   const db = drizzle(pool)
   const restauranteId = (c as any).user.id
-  const { nombre, direccion, direccionTexto, direccionLat, direccionLng, direccionSoloTexto, envioCobraCadeteria, telefono, image, imageLight, username, deliveryFee, whatsappEnabled, whatsappNumber, comprobantesWhatsapp, transferenciaAlias, colorPrimario, colorSecundario, usarColorUnico, disenoAlternativo, gtmContainerId, metaPixelId, tienda } = c.req.valid('json')
+  const { nombre, direccion, direccionTexto, direccionLat, direccionLng, direccionSoloTexto, envioCobraCadeteria, envioCoordinarFueraZona, envioCoordinarRadioKm, telefono, image, imageLight, username, deliveryFee, whatsappEnabled, whatsappNumber, comprobantesWhatsapp, transferenciaAlias, colorPrimario, colorSecundario, usarColorUnico, disenoAlternativo, gtmContainerId, metaPixelId, tienda } = c.req.valid('json')
 
   try {
     // Obtener datos actuales del restaurante
@@ -430,6 +432,8 @@ restauranteRoute.put('/update', zValidator('json', updateProfileSchema), async (
     if (direccionLng !== undefined) updateData.direccionLng = direccionLng !== null ? String(direccionLng) : null
     if (direccionSoloTexto !== undefined) updateData.direccionSoloTexto = direccionSoloTexto
     if (envioCobraCadeteria !== undefined) updateData.envioCobraCadeteria = envioCobraCadeteria
+    if (envioCoordinarFueraZona !== undefined) updateData.envioCoordinarFueraZona = envioCoordinarFueraZona
+    if (envioCoordinarRadioKm !== undefined) updateData.envioCoordinarRadioKm = envioCoordinarRadioKm
     if (deliveryFee !== undefined) updateData.deliveryFee = deliveryFee
     if (whatsappEnabled !== undefined) updateData.whatsappEnabled = whatsappEnabled
 
