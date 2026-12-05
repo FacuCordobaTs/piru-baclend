@@ -24,6 +24,7 @@ import { esMetaPixelIdValido, normalizarMetaPixelId } from '../lib/meta-pixel'
 
 import { actualizarTienda, ImagenTiendaInvalida } from '../lib/tienda-config'
 import { imagenesTienda } from '../lib/tienda-imagenes-r2'
+import { gruposVariantesExtra } from '../lib/variantes-extra'
 
 // Configuración de R2
 const R2_ACCOUNT_ID = process.env.R2_ACCOUNT_ID
@@ -177,6 +178,7 @@ restauranteRoute.get('/profile', async (c) => {
         tieneVariantes: ProductoTable.tieneVariantes,
         tituloVariantesPrimarias: ProductoTable.tituloVariantesPrimarias,
         tituloVariantesSecundarias: ProductoTable.tituloVariantesSecundarias,
+        titulosVariantesExtra: ProductoTable.titulosVariantesExtra,
         tituloExtrasPrimarios: ProductoTable.tituloExtrasPrimarios,
         tituloExtrasSecundarios: ProductoTable.tituloExtrasSecundarios,
       })
@@ -307,11 +309,13 @@ restauranteRoute.get('/profile', async (c) => {
       tieneVariantes: p.tieneVariantes,
       tituloVariantesPrimarias: p.tituloVariantesPrimarias,
       tituloVariantesSecundarias: p.tituloVariantesSecundarias,
+      titulosVariantesExtra: p.titulosVariantesExtra,
       tituloExtrasPrimarios: p.tituloExtrasPrimarios,
       tituloExtrasSecundarios: p.tituloExtrasSecundarios,
       etiquetas: etiquetasPorProducto.get(p.id) || [],
       variantes: (variantesPorProducto.get(p.id) || []).filter(v => v.grupo === 1),
       variantesSecundarias: (variantesPorProducto.get(p.id) || []).filter(v => v.grupo === 2),
+      gruposVariantesExtra: gruposVariantesExtra(variantesPorProducto.get(p.id) || [], p.titulosVariantesExtra),
       ingredientes: ingredientesPorProducto.get(p.id) || [],
       agregados: agregadosPorProducto.get(p.id) || [],
       agregadosPrimarios: (agregadosPorProducto.get(p.id) || []).filter(a => a.grupo === 1),

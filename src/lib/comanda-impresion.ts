@@ -1,11 +1,16 @@
+import { leerVariantesExtra } from './variantes-extra'
+
 type ItemConfig = {
   productoId: number
   varianteId?: number | null
   varianteSecundariaId?: number | null
+  variantesExtra?: unknown
   ingredientesExcluidos?: unknown
   agregados?: unknown
   nota?: string | null
 }
+
+const idsExtra = (value: unknown) => (leerVariantesExtra(value) ?? []).map((v) => v.id).sort((a, b) => a - b).join(',')
 
 const normalizarJson = (value: unknown) => {
   if (typeof value === 'string') {
@@ -18,6 +23,7 @@ export const mismaConfiguracionItem = (anterior: ItemConfig, siguiente: ItemConf
   anterior.productoId === siguiente.productoId
   && (anterior.varianteId ?? null) === (siguiente.varianteId ?? null)
   && (anterior.varianteSecundariaId ?? null) === (siguiente.varianteSecundariaId ?? null)
+  && idsExtra(anterior.variantesExtra) === idsExtra(siguiente.variantesExtra)
   && normalizarJson(anterior.ingredientesExcluidos) === normalizarJson(siguiente.ingredientesExcluidos)
   && normalizarJson(anterior.agregados) === normalizarJson(siguiente.agregados)
   && (anterior.nota ?? null) === (siguiente.nota ?? null)

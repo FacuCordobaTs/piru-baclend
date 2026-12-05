@@ -476,6 +476,9 @@ export const itemPedidoUnificado = mysqlTable("item_pedido_unificado", {
   // Se conserva la variante original como precio base para retrocompatibilidad.
   varianteSecundariaId: int("variante_secundaria_id"),
   varianteSecundariaNombre: varchar("variante_secundaria_nombre", { length: 255 }),
+  // Elecciones de los grupos de variantes extra (3º en adelante), copiadas al pedir:
+  // [{ grupo, id, nombre, precio }] ordenado por grupo. NULL = sin grupos extra. Ver lib/variantes-extra.ts.
+  variantesExtra: json("variantes_extra"),
   cantidad: int("cantidad").default(1).notNull(),
   // Cantidad de esta fila que ya fue enviada a cocina. Permite imprimir sólo
   // las unidades agregadas después de abrir una mesa, incluso tras un reload.
@@ -533,6 +536,8 @@ export const producto = mysqlTable("producto", {
   // exactamente el copy que consumen las versiones anteriores de la tienda.
   tituloVariantesPrimarias: varchar("titulo_variantes_primarias", { length: 120 }).default("Elegí una opción").notNull(),
   tituloVariantesSecundarias: varchar("titulo_variantes_secundarias", { length: 120 }).default("Elegí también una segunda opción").notNull(),
+  // Títulos de los grupos de variantes extra: índice i = `variante_producto.grupo` i + 3. NULL = sin grupos extra.
+  titulosVariantesExtra: json("titulos_variantes_extra"),
   tituloExtrasPrimarios: varchar("titulo_extras_primarios", { length: 120 }).default("Extras").notNull(),
   tituloExtrasSecundarios: varchar("titulo_extras_secundarios", { length: 120 }).default("Extras").notNull(),
   permiteNota: boolean("permite_nota").default(false).notNull(),
@@ -556,7 +561,8 @@ export const varianteProducto = mysqlTable("variante_producto", {
     .notNull(),
   nombre: varchar("nombre", { length: 255 }).notNull(),
   precio: decimal("precio", { precision: 10, scale: 2 }).notNull(),
-  // 1 = variante primaria con precio absoluto; 2 = segunda elección cuyo precio es un adicional.
+  // 1 = variante primaria con precio absoluto; 2 = segunda elección cuyo precio es un adicional;
+  // 3+ = grupos extra, con la misma regla que el 2 y su título en `producto.titulos_variantes_extra`.
   grupo: int("grupo").default(1).notNull(),
   activo: boolean("activo").default(true).notNull(),
   // Costo de canje propio de la variante primaria (grupo 1). NULL = usa el de `producto_puntos`;

@@ -12,6 +12,7 @@ import { and, desc, eq, ne, inArray } from 'drizzle-orm'
 import { wsManager } from '../websocket/manager'
 import { leerSuscripcionYPlan } from '../lib/modulos'
 import { tiendaParaPlan } from '../lib/tienda-config'
+import { gruposVariantesExtra } from '../lib/variantes-extra'
 
 const createMesaSchema = z.object({
   nombre: z.string().max(255),
@@ -100,6 +101,7 @@ const mesaRoute = new Hono()
         descuentoFechaFin: ProductoTable.descuentoFechaFin,
         tituloVariantesPrimarias: ProductoTable.tituloVariantesPrimarias,
         tituloVariantesSecundarias: ProductoTable.tituloVariantesSecundarias,
+        titulosVariantesExtra: ProductoTable.titulosVariantesExtra,
         tituloExtrasPrimarios: ProductoTable.tituloExtrasPrimarios,
         tituloExtrasSecundarios: ProductoTable.tituloExtrasSecundarios,
         permiteNota: ProductoTable.permiteNota,
@@ -162,6 +164,7 @@ const mesaRoute = new Hono()
           agregadosSecundarios: agregados.filter(a => a.grupo === 2),
           variantes: variantes.filter(v => v.grupo === 1),
           variantesSecundarias: variantes.filter(v => v.grupo === 2),
+          gruposVariantesExtra: gruposVariantesExtra(variantes, p.titulosVariantesExtra),
         }
       })
     )

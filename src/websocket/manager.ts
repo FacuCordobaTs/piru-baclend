@@ -671,6 +671,7 @@ class WebSocketManager {
         varianteNombre: linea.varianteNombre,
         varianteSecundariaId: linea.varianteSecundariaId,
         varianteSecundariaNombre: linea.varianteSecundariaNombre,
+        ...(linea.variantesExtra?.length ? { variantesExtra: linea.variantesExtra, variantesExtraIds: linea.variantesExtra.map((v) => v.id) } : {}),
         postConfirmacion: false,
         estado: 'pending',
       };
@@ -1459,6 +1460,7 @@ class WebSocketManager {
           varianteNombre: r.varianteNombre ?? null,
           varianteSecundariaId: r.varianteSecundariaId ?? null,
           varianteSecundariaNombre: r.varianteSecundariaNombre ?? null,
+          variantesExtra: r.variantesExtra?.length ? r.variantesExtra : null,
           nota: r.nota,
         };
       });
@@ -1691,6 +1693,7 @@ class WebSocketManager {
           varianteNombre: item.varianteNombre,
           varianteSecundariaId: item.varianteSecundariaId,
           varianteSecundariaNombre: item.varianteSecundariaNombre,
+          variantesExtra: item.variantesExtra,
           cantidad: item.cantidad,
           precioUnitario: item.precioUnitario,
           ingredientesExcluidos: item.ingredientesExcluidos,
@@ -1769,6 +1772,7 @@ class WebSocketManager {
         agregados: i.agregados,
         varianteNombre: i.varianteNombre,
         varianteSecundariaNombre: i.varianteSecundariaNombre,
+        variantesExtra: i.variantesExtra,
         nota: i.nota,
       }));
 

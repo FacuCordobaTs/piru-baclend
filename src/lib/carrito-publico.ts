@@ -17,6 +17,7 @@ export type ItemCarritoPublico = {
   cantidad: number
   varianteId?: number
   varianteSecundariaId?: number
+  variantesExtraIds?: number[]
   agregados: number[]
   ingredientesExcluidos: number[]
   nota?: string
@@ -62,7 +63,8 @@ export function validarItems(bruto: unknown): { items: ItemCarritoPublico[] } | 
         return { error: `Línea ${i + 1}: variante inválida` }
     const agregados = listaIds(v.agregados)
     const ingredientesExcluidos = listaIds(v.ingredientesExcluidos)
-    if (!agregados || !ingredientesExcluidos) return { error: `Línea ${i + 1}: opciones inválidas` }
+    const variantesExtraIds = v.variantesExtraIds === undefined ? [] : listaIds(v.variantesExtraIds)
+    if (!agregados || !ingredientesExcluidos || !variantesExtraIds) return { error: `Línea ${i + 1}: opciones inválidas` }
     const nota = textoCorto(v.nota, 300)
     if (nota === null) return { error: `Línea ${i + 1}: nota inválida` }
     items.push({
@@ -70,6 +72,7 @@ export function validarItems(bruto: unknown): { items: ItemCarritoPublico[] } | 
       cantidad: cantidad as number,
       ...(idPositivo(v.varianteId) ? { varianteId: v.varianteId } : {}),
       ...(idPositivo(v.varianteSecundariaId) ? { varianteSecundariaId: v.varianteSecundariaId } : {}),
+      ...(variantesExtraIds.length ? { variantesExtraIds } : {}),
       agregados,
       ingredientesExcluidos,
       ...(nota ? { nota } : {}),

@@ -24,6 +24,9 @@ export interface ItemPedidoWS {
   varianteNombre?: string;
   varianteSecundariaId?: number;
   varianteSecundariaNombre?: string;
+  /** Grupos de variantes 3+ elegidos; `variantesExtraIds` es lo que se vuelve a resolver al confirmar. */
+  variantesExtra?: Array<{ grupo: number; id: number; nombre: string; precio: number }>;
+  variantesExtraIds?: number[];
   postConfirmacion?: boolean;
   estado?: string;
 }

@@ -48,6 +48,7 @@ import { restauranteDeOrigenPaginas } from '../lib/sitios-publicados'
 import { leerOpcionesCarta, resolverOpcionesItems } from '../lib/opciones-pedido'
 import { geocodificarDireccion } from '../services/geocoding'
 import { elegirDireccion, sugerirDirecciones } from '../services/direcciones'
+import { gruposVariantesExtra, PRIMER_GRUPO_EXTRA, resolverVariantesExtra, leerVariantesExtra, type VarianteExtraElegida } from '../lib/variantes-extra'
 
 function isDiscountActive(descuento: number | null, inicio: Date | null, fin: Date | null): boolean {
   if (!descuento || descuento === 0) return false
@@ -577,6 +578,7 @@ const obtenerRestaurantePublico = async (c: Context) => {
                     agregadosSecundarios: agregados.filter(a => a.grupo === 2),
                     variantes: variantes.filter(v => v.grupo === 1),
                     variantesSecundarias: variantes.filter(v => v.grupo === 2),
+                    gruposVariantesExtra: gruposVariantesExtra(variantes, p.titulosVariantesExtra),
                 }
             })
         )
@@ -800,6 +802,7 @@ publicRoute.get('/sala/join/:token', async (c) => {
             categoriaOrden: CategoriaTable.orden,
             tituloVariantesPrimarias: ProductoTable.tituloVariantesPrimarias,
             tituloVariantesSecundarias: ProductoTable.tituloVariantesSecundarias,
+            titulosVariantesExtra: ProductoTable.titulosVariantesExtra,
             tituloExtrasPrimarios: ProductoTable.tituloExtrasPrimarios,
             tituloExtrasSecundarios: ProductoTable.tituloExtrasSecundarios,
             permiteNota: ProductoTable.permiteNota,
@@ -840,6 +843,7 @@ publicRoute.get('/sala/join/:token', async (c) => {
                     agregadosSecundarios: agregados.filter(a => a.grupo === 2),
                     variantes: variantes.filter(v => v.grupo === 1),
                     variantesSecundarias: variantes.filter(v => v.grupo === 2),
+                    gruposVariantesExtra: gruposVariantesExtra(variantes, p.titulosVariantesExtra),
                 }
             })
         )
@@ -1013,6 +1017,7 @@ const createDeliverySchema = z.object({
         productoId: z.number().int().positive(),
         varianteId: z.number().int().positive().optional(),
         varianteSecundariaId: z.number().int().positive().optional(),
+        variantesExtraIds: z.array(z.number().int().positive()).max(20).optional(),
         cantidad: z.number().int().positive().default(1),
         ingredientesExcluidos: z.array(z.number().int().positive()).optional(),
         agregados: z.array(z.object({
@@ -1175,6 +1180,12 @@ publicRoute.post('/delivery/create', zValidator('json', createDeliverySchema), a
             .where(and(inArray(VarianteProductoTable.productoId, uniqueProductosIds), eq(VarianteProductoTable.activo, true)))
         const requierenPrimaria = new Set(opcionesRequeridas.filter(v => v.grupo === 1).map(v => v.productoId))
         const requierenSecundaria = new Set(opcionesRequeridas.filter(v => v.grupo === 2).map(v => v.productoId))
+        const opcionesExtraPorProducto = new Map<number, Array<typeof VarianteProductoTable.$inferSelect>>()
+        for (const v of await db.select().from(VarianteProductoTable).where(and(
+            inArray(VarianteProductoTable.productoId, uniqueProductosIds), gte(VarianteProductoTable.grupo, PRIMER_GRUPO_EXTRA), eq(VarianteProductoTable.activo, true),
+        ))) opcionesExtraPorProducto.set(v.productoId, [...(opcionesExtraPorProducto.get(v.productoId) ?? []), v])
+        const variantesExtraPorItem = new Map<object, VarianteExtraElegida[]>()
+        const adicionalExtra = (item: object) => (variantesExtraPorItem.get(item) ?? []).reduce((suma, v) => suma + v.precio, 0)
 
         let total = 0
         let montoDescuentoCampana = 0
@@ -1195,6 +1206,9 @@ publicRoute.post('/delivery/create', zValidator('json', createDeliverySchema), a
             if (item.varianteSecundariaId && variantesSecundariasMap.get(item.varianteSecundariaId)?.productoId !== item.productoId) {
                 return c.json({ message: 'La segunda variante no pertenece al producto', success: false }, 400)
             }
+            const extra = resolverVariantesExtra(opcionesExtraPorProducto.get(item.productoId) ?? [], item.variantesExtraIds, { exigirTodos: true })
+            if (!extra.ok) return c.json({ message: extra.error, success: false }, 400)
+            variantesExtraPorItem.set(item, extra.elegidas)
             if (row.producto.soloCanjePuntos && !item.esCanjePuntos) {
                 return c.json({ message: 'Este producto sólo se puede canjear por puntos', success: false }, 400)
             }
@@ -1213,6 +1227,7 @@ publicRoute.post('/delivery/create', zValidator('json', createDeliverySchema), a
                 if (item.varianteSecundariaId && variantesSecundariasMap.has(item.varianteSecundariaId)) {
                     precioBase += parseFloat(variantesSecundariasMap.get(item.varianteSecundariaId).precio)
                 }
+                precioBase += adicionalExtra(item)
                 const descuentoPct = isDiscountActive(row.producto.descuento || 0, row.producto.descuentoFechaInicio, row.producto.descuentoFechaFin)
                     ? row.producto.descuento || 0 : 0
                 const precioOferta = aplicarOfertaProducto(precioBase, descuentoPct, item.productoId, ofertaCampana)
@@ -1581,6 +1596,7 @@ publicRoute.post('/delivery/create', zValidator('json', createDeliverySchema), a
                 if (item.varianteSecundariaId && variantesSecundariasMap.has(item.varianteSecundariaId)) {
                     precioVal += parseFloat(variantesSecundariasMap.get(item.varianteSecundariaId).precio)
                 }
+                precioVal += adicionalExtra(item)
                 const descuentoPct = isDiscountActive(row.producto.descuento || 0, row.producto.descuentoFechaInicio, row.producto.descuentoFechaFin)
                     ? row.producto.descuento || 0 : 0
                 precioVal = aplicarOfertaProducto(precioVal, descuentoPct, item.productoId, ofertaCampana).precioFinal
@@ -1608,6 +1624,7 @@ publicRoute.post('/delivery/create', zValidator('json', createDeliverySchema), a
                 varianteNombre: item.varianteId && variantesMap.has(item.varianteId) ? variantesMap.get(item.varianteId).nombre : null,
                 varianteSecundariaId: item.varianteSecundariaId || null,
                 varianteSecundariaNombre: item.varianteSecundariaId && variantesSecundariasMap.has(item.varianteSecundariaId) ? variantesSecundariasMap.get(item.varianteSecundariaId).nombre : null,
+                variantesExtra: variantesExtraPorItem.get(item)?.length ? variantesExtraPorItem.get(item) : null,
                 cantidad: item.cantidad,
                 precioUnitario,
                 ingredientesExcluidos: item.ingredientesExcluidos?.length ? item.ingredientesExcluidos : null,
@@ -1819,6 +1836,7 @@ const createTakeawaySchema = z.object({
         productoId: z.number().int().positive(),
         varianteId: z.number().int().positive().optional(),
         varianteSecundariaId: z.number().int().positive().optional(),
+        variantesExtraIds: z.array(z.number().int().positive()).max(20).optional(),
         cantidad: z.number().int().positive().default(1),
         ingredientesExcluidos: z.array(z.number().int().positive()).optional(),
         agregados: z.array(z.object({
@@ -1904,6 +1922,12 @@ publicRoute.post('/takeaway/create', zValidator('json', createTakeawaySchema), a
             .where(and(inArray(VarianteProductoTable.productoId, uniqueProductosIds), eq(VarianteProductoTable.activo, true)))
         const requierenPrimaria = new Set(opcionesRequeridas.filter(v => v.grupo === 1).map(v => v.productoId))
         const requierenSecundaria = new Set(opcionesRequeridas.filter(v => v.grupo === 2).map(v => v.productoId))
+        const opcionesExtraPorProducto = new Map<number, Array<typeof VarianteProductoTable.$inferSelect>>()
+        for (const v of await db.select().from(VarianteProductoTable).where(and(
+            inArray(VarianteProductoTable.productoId, uniqueProductosIds), gte(VarianteProductoTable.grupo, PRIMER_GRUPO_EXTRA), eq(VarianteProductoTable.activo, true),
+        ))) opcionesExtraPorProducto.set(v.productoId, [...(opcionesExtraPorProducto.get(v.productoId) ?? []), v])
+        const variantesExtraPorItem = new Map<object, VarianteExtraElegida[]>()
+        const adicionalExtra = (item: object) => (variantesExtraPorItem.get(item) ?? []).reduce((suma, v) => suma + v.precio, 0)
 
         let total = 0
         let montoDescuentoCampanaTk = 0
@@ -1924,6 +1948,9 @@ publicRoute.post('/takeaway/create', zValidator('json', createTakeawaySchema), a
             if (item.varianteSecundariaId && variantesSecundariasMap.get(item.varianteSecundariaId)?.productoId !== item.productoId) {
                 return c.json({ message: 'La segunda variante no pertenece al producto', success: false }, 400)
             }
+            const extra = resolverVariantesExtra(opcionesExtraPorProducto.get(item.productoId) ?? [], item.variantesExtraIds, { exigirTodos: true })
+            if (!extra.ok) return c.json({ message: extra.error, success: false }, 400)
+            variantesExtraPorItem.set(item, extra.elegidas)
             if (row.producto.soloCanjePuntos && !item.esCanjePuntos) {
                 return c.json({ message: 'Este producto sólo se puede canjear por puntos', success: false }, 400)
             }
@@ -1942,6 +1969,7 @@ publicRoute.post('/takeaway/create', zValidator('json', createTakeawaySchema), a
                 if (item.varianteSecundariaId && variantesSecundariasMap.has(item.varianteSecundariaId)) {
                     precioBase += parseFloat(variantesSecundariasMap.get(item.varianteSecundariaId).precio)
                 }
+                precioBase += adicionalExtra(item)
                 const descuentoPctTk = isDiscountActive(row.producto.descuento || 0, row.producto.descuentoFechaInicio, row.producto.descuentoFechaFin)
                     ? row.producto.descuento || 0 : 0
                 const precioOferta = aplicarOfertaProducto(precioBase, descuentoPctTk, item.productoId, ofertaCampana)
@@ -2235,6 +2263,7 @@ publicRoute.post('/takeaway/create', zValidator('json', createTakeawaySchema), a
                 if (item.varianteSecundariaId && variantesSecundariasMap.has(item.varianteSecundariaId)) {
                     precioVal += parseFloat(variantesSecundariasMap.get(item.varianteSecundariaId).precio)
                 }
+                precioVal += adicionalExtra(item)
                 const descuentoPctItem = isDiscountActive(row.producto.descuento || 0, row.producto.descuentoFechaInicio, row.producto.descuentoFechaFin)
                     ? row.producto.descuento || 0 : 0
                 precioVal = aplicarOfertaProducto(precioVal, descuentoPctItem, item.productoId, ofertaCampana).precioFinal
@@ -2262,6 +2291,7 @@ publicRoute.post('/takeaway/create', zValidator('json', createTakeawaySchema), a
                 varianteNombre: item.varianteId && variantesMap.has(item.varianteId) ? variantesMap.get(item.varianteId).nombre : null,
                 varianteSecundariaId: item.varianteSecundariaId || null,
                 varianteSecundariaNombre: item.varianteSecundariaId && variantesSecundariasMap.has(item.varianteSecundariaId) ? variantesSecundariasMap.get(item.varianteSecundariaId).nombre : null,
+                variantesExtra: variantesExtraPorItem.get(item)?.length ? variantesExtraPorItem.get(item) : null,
                 cantidad: item.cantidad,
                 precioUnitario,
                 ingredientesExcluidos: item.ingredientesExcluidos?.length ? item.ingredientesExcluidos : null,
@@ -2831,6 +2861,7 @@ publicRoute.get('/restaurante/:id/mis-pedidos/:telefono', async (c) => {
                         varianteNombre: ItemPedidoUnificadoTable.varianteNombre,
                         varianteSecundariaId: ItemPedidoUnificadoTable.varianteSecundariaId,
                         varianteSecundariaNombre: ItemPedidoUnificadoTable.varianteSecundariaNombre,
+                        variantesExtra: ItemPedidoUnificadoTable.variantesExtra,
                         ingredientesExcluidos: ItemPedidoUnificadoTable.ingredientesExcluidos,
                         agregados: ItemPedidoUnificadoTable.agregados,
                         nota: ItemPedidoUnificadoTable.nota,
@@ -2929,6 +2960,7 @@ publicRoute.get('/pedido-info/:id', async (c) => {
                 varianteNombre: ItemPedidoUnificadoTable.varianteNombre,
                 varianteSecundariaId: ItemPedidoUnificadoTable.varianteSecundariaId,
                 varianteSecundariaNombre: ItemPedidoUnificadoTable.varianteSecundariaNombre,
+                variantesExtra: ItemPedidoUnificadoTable.variantesExtra,
                 ingredientesExcluidos: ItemPedidoUnificadoTable.ingredientesExcluidos,
                 agregados: ItemPedidoUnificadoTable.agregados,
                 nota: ItemPedidoUnificadoTable.nota,
@@ -3056,6 +3088,7 @@ publicRoute.get('/pedido-info/:id', async (c) => {
                         varianteNombre: i.varianteNombre,
                         varianteSecundariaId: i.varianteSecundariaId,
                         varianteSecundariaNombre: i.varianteSecundariaNombre,
+                        variantesExtra: leerVariantesExtra(i.variantesExtra),
                         nombreProducto: i.nombreProducto,
                         ingredientesExcluidos: i.ingredientesExcluidos,
                         ingredientesExcluidosNombres,

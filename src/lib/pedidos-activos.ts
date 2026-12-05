@@ -258,6 +258,7 @@ export async function selectPedidosEnriquecidos(
           varianteNombre: ItemPedidoUnificadoTable.varianteNombre,
           varianteSecundariaId: ItemPedidoUnificadoTable.varianteSecundariaId,
           varianteSecundariaNombre: ItemPedidoUnificadoTable.varianteSecundariaNombre,
+          variantesExtra: ItemPedidoUnificadoTable.variantesExtra,
           cantidad: ItemPedidoUnificadoTable.cantidad,
           cantidadImpresa: ItemPedidoUnificadoTable.cantidadImpresa,
           precioUnitario: ItemPedidoUnificadoTable.precioUnitario,

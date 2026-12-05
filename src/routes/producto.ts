@@ -5,7 +5,7 @@ import { drizzle, type MySql2Database } from 'drizzle-orm/mysql2'
 import { authMiddleware } from '../middleware/auth'
 import { zValidator } from '@hono/zod-validator'
 import { z } from 'zod'
-import { eq, and, inArray, like, notInArray, isNull, sql } from 'drizzle-orm'
+import { eq, and, inArray, like, notInArray, isNull, sql, gte } from 'drizzle-orm'
 import { S3Client, PutObjectCommand, DeleteObjectCommand } from "@aws-sdk/client-s3";
 import UUID = require("uuid-js");
 import { errorImagenDataUrl, leerImagenesExtra, MAX_IMAGENES_EXTRA, resolverImagenesProducto } from '../lib/producto-imagenes'
@@ -13,6 +13,7 @@ import { descargarImagenRemota, ImagenRemotaInvalida } from '../lib/imagenes-rem
 import { esImagenProductoPropia, guardarImagenProductoImportada } from '../lib/producto-imagenes-r2'
 import { quitarProductosEjemplo } from '../lib/productos-ejemplo-db'
 import { productoCanjeable } from '../lib/puntos-variantes'
+import { gruposVariantesExtra, normalizarGruposEntrada } from '../lib/variantes-extra'
 
 
 const R2_ACCOUNT_ID = process.env.R2_ACCOUNT_ID;
@@ -188,6 +189,15 @@ async function guardarProductoAtomico(accion: (db: MySql2Database<Record<string,
   }
 }
 
+const gruposVariantesExtraSchema = z.array(z.object({
+  titulo: z.string().trim().min(1).max(120),
+  opciones: z.array(z.object({
+    id: z.number().optional(),
+    nombre: z.string().min(1).max(255),
+    precio: z.number().min(0),
+  })).max(100),
+})).max(20)
+
 const createProductSchema = z.object({
   activo: z.boolean().optional().default(true),
   nombre: z.string().trim().min(1).max(255),
@@ -226,6 +236,8 @@ const createProductSchema = z.object({
     nombre: z.string().min(1).max(255),
     precio: z.number().min(0),
   })).optional(),
+  // Grupos 3+ en orden (posición 0 = grupo 3). Ausente = no tocar; [] = borrarlos.
+  gruposVariantesExtra: gruposVariantesExtraSchema.optional(),
 });
 
 const updateProductSchema = z.object({
@@ -267,6 +279,8 @@ const updateProductSchema = z.object({
     nombre: z.string().min(1).max(255),
     precio: z.number().min(0),
   })).optional(),
+  // Grupos 3+ en orden (posición 0 = grupo 3). Ausente = no tocar; [] = borrarlos.
+  gruposVariantesExtra: gruposVariantesExtraSchema.optional(),
 });
 
 const productoRoute = new Hono()
@@ -326,6 +340,7 @@ const productoRoute = new Hono()
         descuentoFechaFin: ProductoTable.descuentoFechaFin,
         tituloVariantesPrimarias: ProductoTable.tituloVariantesPrimarias,
         tituloVariantesSecundarias: ProductoTable.tituloVariantesSecundarias,
+        titulosVariantesExtra: ProductoTable.titulosVariantesExtra,
         tituloExtrasPrimarios: ProductoTable.tituloExtrasPrimarios,
         tituloExtrasSecundarios: ProductoTable.tituloExtrasSecundarios,
         permiteNota: ProductoTable.permiteNota,
@@ -401,6 +416,7 @@ const productoRoute = new Hono()
           etiquetas: etiquetas,
           variantes: variantes.filter(v => v.grupo === 1),
           variantesSecundarias: variantes.filter(v => v.grupo === 2),
+          gruposVariantesExtra: gruposVariantesExtra(variantes, p.titulosVariantesExtra),
         }
       })
     )
@@ -500,6 +516,13 @@ const productoRoute = new Hono()
       await db.insert(VarianteProductoTable).values(
         variantesSecundarias.map(v => ({ productoId, nombre: v.nombre, precio: v.precio.toString(), grupo: 2 }))
       )
+    }
+    const gruposExtra = normalizarGruposEntrada(c.req.valid('json').gruposVariantesExtra ?? [])
+    if (gruposExtra.length) {
+      await db.update(ProductoTable).set({ titulosVariantesExtra: gruposExtra.map(g => g.titulo) }).where(eq(ProductoTable.id, productoId))
+      await db.insert(VarianteProductoTable).values(gruposExtra.flatMap(g =>
+        g.opciones.map(o => ({ productoId, nombre: o.nombre, precio: o.precio.toString(), grupo: g.grupo }))
+      ))
     }
 
     // Asociar ingredientes si se proporcionaron
@@ -607,8 +630,9 @@ const productoRoute = new Hono()
     }
 
     const opcionesGuardadas = await db.select().from(VarianteProductoTable).where(eq(VarianteProductoTable.productoId, productoId))
+    const [titulosGuardados] = await db.select({ t: ProductoTable.titulosVariantesExtra }).from(ProductoTable).where(eq(ProductoTable.id, productoId))
     return c.json({ message: 'Producto creado correctamente', success: true, data: product, productoId, imagenUrl: newImageUrl ?? null, imagenesExtra: imagenesExtraGuardadas,
-      variantes: opcionesGuardadas.filter(v => v.grupo === 1), variantesSecundarias: opcionesGuardadas.filter(v => v.grupo === 2), etiquetaAutoGenerada: etiquetaAuto }, 200)
+      variantes: opcionesGuardadas.filter(v => v.grupo === 1), variantesSecundarias: opcionesGuardadas.filter(v => v.grupo === 2), gruposVariantesExtra: gruposVariantesExtra(opcionesGuardadas, titulosGuardados?.t), etiquetaAutoGenerada: etiquetaAuto }, 200)
     })
   })
 
@@ -777,6 +801,30 @@ const productoRoute = new Hono()
       }
     }
 
+    // Grupos extra (3+): la posición define el grupo, así que una opción puede cambiar de grupo
+    // si el dueño quita uno del medio.
+    const gruposExtraEntrada = c.req.valid('json').gruposVariantesExtra
+    if (gruposExtraEntrada !== undefined) {
+      const gruposExtra = normalizarGruposEntrada(gruposExtraEntrada)
+      const idsConservados = gruposExtra.flatMap(g => g.opciones.map(o => o.id).filter((x): x is number => !!x))
+      await db.delete(VarianteProductoTable).where(and(
+        eq(VarianteProductoTable.productoId, id), gte(VarianteProductoTable.grupo, 3),
+        ...(idsConservados.length ? [notInArray(VarianteProductoTable.id, idsConservados)] : []),
+      ))
+      for (const g of gruposExtra) {
+        for (const o of g.opciones) {
+          if (o.id) {
+            await db.update(VarianteProductoTable).set({ nombre: o.nombre, precio: o.precio.toString(), grupo: g.grupo })
+              .where(and(eq(VarianteProductoTable.id, o.id), eq(VarianteProductoTable.productoId, id), gte(VarianteProductoTable.grupo, 3)))
+          } else {
+            await db.insert(VarianteProductoTable).values({ productoId: id, nombre: o.nombre, precio: o.precio.toString(), grupo: g.grupo })
+          }
+        }
+      }
+      await db.update(ProductoTable).set({ titulosVariantesExtra: gruposExtra.length ? gruposExtra.map(g => g.titulo) : null })
+        .where(and(eq(ProductoTable.id, id), eq(ProductoTable.restauranteId, restauranteId)))
+    }
+
     // Actualizar ingredientes si se proporcionaron
     if (ingredienteIds !== undefined) {
       // Eliminar relaciones existentes
@@ -906,9 +954,10 @@ const productoRoute = new Hono()
     }
 
     const opcionesGuardadas = await db.select().from(VarianteProductoTable).where(eq(VarianteProductoTable.productoId, id))
+    const [titulosGuardados] = await db.select({ t: ProductoTable.titulosVariantesExtra }).from(ProductoTable).where(eq(ProductoTable.id, id))
     return c.json({ message: 'Producto actualizado correctamente', success: true,
       ...(newImageUrl ? { imagenUrl: newImageUrl } : {}), ...(imagenes.imagenesExtra ? { imagenesExtra: imagenes.imagenesExtra } : {}),
-      variantes: opcionesGuardadas.filter(v => v.grupo === 1), variantesSecundarias: opcionesGuardadas.filter(v => v.grupo === 2) }, 200)
+      variantes: opcionesGuardadas.filter(v => v.grupo === 1), variantesSecundarias: opcionesGuardadas.filter(v => v.grupo === 2), gruposVariantesExtra: gruposVariantesExtra(opcionesGuardadas, titulosGuardados?.t) }, 200)
     })
     if (respuesta.ok && huerfanas.length > 0) await Promise.all(huerfanas.map(deleteImage))
     return respuesta
@@ -959,6 +1008,7 @@ const productoRoute = new Hono()
         descuento: ProductoTable.descuento,
         tituloVariantesPrimarias: ProductoTable.tituloVariantesPrimarias,
         tituloVariantesSecundarias: ProductoTable.tituloVariantesSecundarias,
+        titulosVariantesExtra: ProductoTable.titulosVariantesExtra,
         tituloExtrasPrimarios: ProductoTable.tituloExtrasPrimarios,
         tituloExtrasSecundarios: ProductoTable.tituloExtrasSecundarios,
         permiteNota: ProductoTable.permiteNota,
@@ -1029,6 +1079,7 @@ const productoRoute = new Hono()
           etiquetas,
           variantes: variantes.filter(v => v.grupo === 1),
           variantesSecundarias: variantes.filter(v => v.grupo === 2),
+          gruposVariantesExtra: gruposVariantesExtra(variantes, p.titulosVariantesExtra),
         }
       })
     )

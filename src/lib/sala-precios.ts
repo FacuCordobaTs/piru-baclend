@@ -11,6 +11,7 @@
  * Se usa al agregar (para que todos vean el precio real) y otra vez al confirmar (la carta pudo
  * cambiar mientras el grupo elegía).
  */
+import { resolverVariantesExtra, type VarianteExtraElegida } from './variantes-extra'
 import { and, eq, inArray, isNull } from 'drizzle-orm'
 import type { MySql2Database } from 'drizzle-orm/mysql2'
 import { producto as ProductoTable, varianteProducto as VarianteProductoTable } from '../db/schema'
@@ -47,11 +48,12 @@ export function descuentoVigente(producto: Omit<ProductoPrecio, 'precio'>, ahora
  */
 export function precioUnitarioSala(
   producto: ProductoPrecio,
-  opciones: { variante?: ConPrecio | null; secundaria?: ConPrecio | null; agregados?: ConPrecio[] } = {},
+  opciones: { variante?: ConPrecio | null; secundaria?: ConPrecio | null; variantesExtra?: ConPrecio[]; agregados?: ConPrecio[] } = {},
   ahora = new Date(),
 ): number {
   let base = opciones.variante ? numero(opciones.variante.precio) : numero(producto.precio)
   if (opciones.secundaria) base += numero(opciones.secundaria.precio)
+  for (const v of opciones.variantesExtra ?? []) base += numero(v.precio)
   const pct = descuentoVigente(producto, ahora)
   if (pct > 0) base = base * (1 - pct / 100)
   const extras = (opciones.agregados ?? []).reduce((suma, a) => suma + numero(a.precio), 0)
@@ -70,6 +72,7 @@ export type ItemSalaPedido = {
   cantidad: unknown
   varianteId?: unknown
   varianteSecundariaId?: unknown
+  variantesExtraIds?: unknown
   agregados?: unknown
   ingredientesExcluidos?: unknown
   nota?: unknown
@@ -86,6 +89,8 @@ export type ItemSalaResuelto = {
   varianteNombre?: string
   varianteSecundariaId?: number
   varianteSecundariaNombre?: string
+  /** Grupos 3+ elegidos (lib/variantes-extra.ts). */
+  variantesExtra?: VarianteExtraElegida[]
   agregados: Array<{ id: number; nombre: string; precio: string }>
   ingredientesExcluidos: number[]
   ingredientesExcluidosNombres: string[]
@@ -182,6 +187,8 @@ export function armarItemsSala(pedidos: ItemSalaPedido[], carta: CartaSala, ahor
       return { ok: false, error: `Una opción de ${producto.nombre} ya no está disponible. Revisá el pedido.` }
     if ((primarias.length > 0 && !variante) || (secundarias.length > 0 && !secundaria))
       return { ok: false, error: `Elegí las opciones de ${producto.nombre}.` }
+    const extra = resolverVariantesExtra(delProducto, pedido.variantesExtraIds, { exigirTodos: true })
+    if (!extra.ok) return { ok: false, error: `Elegí las opciones de ${producto.nombre}.` }
 
     const extrasDelProducto = new Map(carta.extras.filter((e) => e.productoId === producto.id).map((e) => [e.id, e]))
     const elegidos = idsAgregados(pedido.agregados)
@@ -195,16 +202,17 @@ export function armarItemsSala(pedidos: ItemSalaPedido[], carta: CartaSala, ahor
     const ingredientesDelProducto = new Map(carta.ingredientes.filter((i) => i.productoId === producto.id).map((i) => [i.id, i.nombre]))
     const ingredientesExcluidos = idsLista(pedido.ingredientesExcluidos).filter((i) => ingredientesDelProducto.has(i))
 
-    const variantes = [variante?.nombre, secundaria?.nombre].filter(Boolean).join(' · ')
+    const variantes = [variante?.nombre, secundaria?.nombre, ...extra.elegidas.map((v) => v.nombre)].filter(Boolean).join(' · ')
     const nota = producto.permiteNota && typeof pedido.nota === 'string' ? pedido.nota.trim().slice(0, 500) || null : null
     items.push({
       productoId: producto.id,
       cantidad,
-      precioUnitario: precioUnitarioSala(producto, { variante, secundaria, agregados }, ahora).toFixed(2),
+      precioUnitario: precioUnitarioSala(producto, { variante, secundaria, variantesExtra: extra.elegidas, agregados }, ahora).toFixed(2),
       nombreProducto: variantes ? `${producto.nombre} - ${variantes}` : producto.nombre,
       imagenUrl: producto.imagenUrl,
       ...(variante ? { varianteId: variante.id, varianteNombre: variante.nombre } : {}),
       ...(secundaria ? { varianteSecundariaId: secundaria.id, varianteSecundariaNombre: secundaria.nombre } : {}),
+      ...(extra.elegidas.length ? { variantesExtra: extra.elegidas } : {}),
       agregados,
       ingredientesExcluidos,
       ingredientesExcluidosNombres: ingredientesExcluidos.map((i) => ingredientesDelProducto.get(i)!),

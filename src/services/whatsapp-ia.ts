@@ -28,6 +28,7 @@ import { asignarAliasAPedido } from './cucuru'
 import { wsManager } from '../websocket/manager'
 import { emitirEventoPedido } from '../lib/pedidos-activos'
 import { rowToPagoRow, resolverMetodoPagoPedido, proveedorTransferenciaDinamica, isMetodoManualVerificable } from '../lib/metodos-pago'
+import { nombresVariantesExtra } from '../lib/variantes-extra'
 
 const WHATSAPP_IA_ENABLED = false
 
@@ -462,6 +463,7 @@ async function buscarUltimosPedidosCliente(db: any, restauranteId: number, telef
         cantidad: ItemPedidoUnificadoTable.cantidad,
         varianteNombre: ItemPedidoUnificadoTable.varianteNombre,
         varianteSecundariaNombre: ItemPedidoUnificadoTable.varianteSecundariaNombre,
+        variantesExtra: ItemPedidoUnificadoTable.variantesExtra,
         precioUnitario: ItemPedidoUnificadoTable.precioUnitario,
         agregados: ItemPedidoUnificadoTable.agregados,
       })
@@ -486,8 +488,8 @@ async function buscarUltimosPedidosCliente(db: any, restauranteId: number, telef
       items: items.map((item: any) => ({
         nombre: item.nombre ?? 'Producto eliminado',
         cantidad: item.cantidad,
-        ...((item.varianteNombre || item.varianteSecundariaNombre)
-          ? { variante: [item.varianteNombre, item.varianteSecundariaNombre].filter(Boolean).join(' · ') }
+        ...((item.varianteNombre || item.varianteSecundariaNombre || item.variantesExtra)
+          ? { variante: [item.varianteNombre, item.varianteSecundariaNombre, ...nombresVariantesExtra(item.variantesExtra)].filter(Boolean).join(' · ') }
           : {}),
         ...(item.agregados?.length ? { extras: item.agregados.map((a: any) => a.nombre) } : {}),
       })),

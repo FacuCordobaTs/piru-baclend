@@ -23,7 +23,8 @@ import {
 } from '../db/schema'
 import { drizzle, type MySql2Database } from 'drizzle-orm/mysql2'
 import { authMiddleware } from '../middleware/auth'
-import { eq, ne, desc, and, or, not, inArray, notInArray, sql } from 'drizzle-orm'
+import { eq, ne, desc, and, or, not, inArray, notInArray, sql, gte } from 'drizzle-orm'
+import { idsVariantesExtra, PRIMER_GRUPO_EXTRA, resolverVariantesExtra, type VarianteExtraElegida } from '../lib/variantes-extra'
 import { zValidator } from '@hono/zod-validator'
 import { z } from 'zod'
 import { wsManager } from '../websocket/manager'
@@ -60,6 +61,7 @@ const itemSchema = z.object({
   productoId: z.number().int().positive(),
   varianteId: z.number().int().positive().optional(),
   varianteSecundariaId: z.number().int().positive().optional(),
+  variantesExtraIds: z.array(z.number().int().positive()).max(20).optional(),
   cantidad: z.number().int().positive().default(1),
   ingredientesExcluidos: z.array(z.number().int().positive()).optional(),
   agregados: z.array(z.object({
@@ -152,6 +154,7 @@ const posItemSchema = z.object({
   productoId: z.number().int().positive(),
   varianteId: z.number().int().positive().nullable().optional(),
   varianteSecundariaId: z.number().int().positive().nullable().optional(),
+  variantesExtraIds: z.array(z.number().int().positive()).max(20).optional(),
   cantidad: z.number().int().positive(),
   ingredientesExcluidos: z.array(z.number().int().positive()).default([]),
   // Sólo el id del agregado es confiable; nombre y precio se resuelven en servidor.
@@ -320,6 +323,14 @@ export async function resolverItemPos(tx: any, restauranteId: number, input: Omi
     )).limit(1)
     if (!varianteSecundaria) return { error: 'ITEM_INVALIDO', message: 'La segunda variante no pertenece al producto' } as const
   }
+  const idsExtra = idsVariantesExtra(input.variantesExtraIds)
+  const opcionesExtra = idsExtra.length ? await tx.select().from(VarianteProductoTable).where(and(
+    eq(VarianteProductoTable.productoId, producto.id),
+    gte(VarianteProductoTable.grupo, PRIMER_GRUPO_EXTRA),
+    eq(VarianteProductoTable.activo, true),
+  )) : []
+  const extra = resolverVariantesExtra(opcionesExtra, idsExtra, { exigirTodos: false })
+  if (!extra.ok) return { error: 'ITEM_INVALIDO', message: extra.error } as const
 
   const ingredienteIds = [...new Set(input.ingredientesExcluidos)]
   if (ingredienteIds.length) {
@@ -342,7 +353,7 @@ export async function resolverItemPos(tx: any, restauranteId: number, input: Omi
     agregados = input.agregados.map(({ id }) => byId.get(id)!)
   }
 
-  const precioBase = Number(variante ? variante.precio : producto.precio) + Number(varianteSecundaria?.precio ?? 0)
+  const precioBase = Number(variante ? variante.precio : producto.precio) + Number(varianteSecundaria?.precio ?? 0) + extra.adicional
   const precioUnitario = precioBase + agregados.reduce((sum, ag) => sum + Number(ag.precio), 0)
   return {
     productoId: producto.id,
@@ -350,6 +361,7 @@ export async function resolverItemPos(tx: any, restauranteId: number, input: Omi
     varianteNombre: variante?.nombre ?? null,
     varianteSecundariaId: varianteSecundaria?.id ?? null,
     varianteSecundariaNombre: varianteSecundaria?.nombre ?? null,
+    variantesExtra: extra.elegidas.length ? extra.elegidas : null,
     cantidad: input.cantidad,
     precioUnitario: precioUnitario.toFixed(2),
     ingredientesExcluidos: ingredienteIds.length ? ingredienteIds : null,
@@ -366,7 +378,7 @@ export async function respuestaPedidoEditable(db: any, restauranteId: number, pe
   const itemsRaw = await db.select({
     id: ItemPedidoUnificadoTable.id, productoId: ItemPedidoUnificadoTable.productoId,
     varianteId: ItemPedidoUnificadoTable.varianteId, varianteNombre: ItemPedidoUnificadoTable.varianteNombre,
-    varianteSecundariaId: ItemPedidoUnificadoTable.varianteSecundariaId, varianteSecundariaNombre: ItemPedidoUnificadoTable.varianteSecundariaNombre,
+    varianteSecundariaId: ItemPedidoUnificadoTable.varianteSecundariaId, varianteSecundariaNombre: ItemPedidoUnificadoTable.varianteSecundariaNombre, variantesExtra: ItemPedidoUnificadoTable.variantesExtra,
     cantidad: ItemPedidoUnificadoTable.cantidad, cantidadImpresa: ItemPedidoUnificadoTable.cantidadImpresa,
     precioUnitario: ItemPedidoUnificadoTable.precioUnitario,
     nombreProducto: ProductoTable.nombre, imagenUrl: ProductoTable.imagenUrl,
@@ -626,6 +638,7 @@ const pedidoUnificadoRoute = new Hono()
         varianteNombre: ItemPedidoUnificadoTable.varianteNombre,
         varianteSecundariaId: ItemPedidoUnificadoTable.varianteSecundariaId,
         varianteSecundariaNombre: ItemPedidoUnificadoTable.varianteSecundariaNombre,
+        variantesExtra: ItemPedidoUnificadoTable.variantesExtra,
         cantidad: ItemPedidoUnificadoTable.cantidad,
         cantidadImpresa: ItemPedidoUnificadoTable.cantidadImpresa,
         precioUnitario: ItemPedidoUnificadoTable.precioUnitario,
@@ -962,6 +975,19 @@ const pedidoUnificadoRoute = new Hono()
         return c.json({ message: 'La segunda variante no pertenece al producto', success: false }, 400)
       }
     }
+    const opcionesExtra = items.some((i) => i.variantesExtraIds?.length)
+      ? await db.select().from(VarianteProductoTable).where(and(
+          inArray(VarianteProductoTable.productoId, uniqueProductosIds),
+          gte(VarianteProductoTable.grupo, PRIMER_GRUPO_EXTRA),
+          eq(VarianteProductoTable.activo, true),
+        ))
+      : []
+    const variantesExtraPorItem = new Map<object, VarianteExtraElegida[]>()
+    for (const item of items) {
+      const extra = resolverVariantesExtra(opcionesExtra.filter((o) => o.productoId === item.productoId), item.variantesExtraIds, { exigirTodos: false })
+      if (!extra.ok) return c.json({ message: extra.error, success: false }, 400)
+      variantesExtraPorItem.set(item, extra.elegidas)
+    }
 
     // precioUnitario incluye los agregados (consistente con el flujo público)
     const computeItemPrecio = (item: typeof items[number]) => {
@@ -973,6 +999,7 @@ const pedidoUnificadoRoute = new Hono()
       if (item.varianteSecundariaId && variantesSecundariasMap.has(item.varianteSecundariaId)) {
         precio += parseFloat(variantesSecundariasMap.get(item.varianteSecundariaId).precio)
       }
+      precio += (variantesExtraPorItem.get(item) ?? []).reduce((suma, v) => suma + v.precio, 0)
       if (item.agregados?.length) {
         for (const ag of item.agregados) {
           precio += parseFloat(String(ag.precio ?? 0)) || 0
@@ -1050,6 +1077,7 @@ const pedidoUnificadoRoute = new Hono()
           varianteNombre: item.varianteId && variantesMap.has(item.varianteId) ? variantesMap.get(item.varianteId).nombre : null,
           varianteSecundariaId: item.varianteSecundariaId || null,
           varianteSecundariaNombre: item.varianteSecundariaId && variantesSecundariasMap.has(item.varianteSecundariaId) ? variantesSecundariasMap.get(item.varianteSecundariaId).nombre : null,
+          variantesExtra: variantesExtraPorItem.get(item)?.length ? variantesExtraPorItem.get(item) : null,
           cantidad: item.cantidad,
           cantidadImpresa: body.impresoOffline ? item.cantidad : 0,
           precioUnitario: computeItemPrecio(item).toFixed(2),

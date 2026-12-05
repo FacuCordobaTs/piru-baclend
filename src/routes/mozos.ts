@@ -28,12 +28,14 @@ import {
   resolverItemPos,
   respuestaPedidoEditable,
 } from './pedido-unificado'
+import { gruposVariantesExtra } from '../lib/variantes-extra'
 
 const ESTADOS_CERRADOS = ['archived', 'cancelled', 'delivered'] as const
 const itemSchema = z.object({
   productoId: z.number().int().positive(),
   varianteId: z.number().int().positive().nullable().optional(),
   varianteSecundariaId: z.number().int().positive().nullable().optional(),
+  variantesExtraIds: z.array(z.number().int().positive()).max(20).optional(),
   cantidad: z.number().int().positive(),
   ingredientesExcluidos: z.array(z.number().int().positive()).default([]),
   agregados: z.array(z.object({ id: z.number().int().positive() })).default([]),
@@ -123,6 +125,7 @@ mozosRoute.get('/menu', async (c) => {
     descuento: ProductoTable.descuento, tieneVariantes: ProductoTable.tieneVariantes, orden: ProductoTable.orden,
     tituloVariantesPrimarias: ProductoTable.tituloVariantesPrimarias,
     tituloVariantesSecundarias: ProductoTable.tituloVariantesSecundarias,
+    titulosVariantesExtra: ProductoTable.titulosVariantesExtra,
     tituloExtrasPrimarios: ProductoTable.tituloExtrasPrimarios,
     tituloExtrasSecundarios: ProductoTable.tituloExtrasSecundarios,
     permiteNota: ProductoTable.permiteNota, tituloNota: ProductoTable.tituloNota,
@@ -146,6 +149,7 @@ mozosRoute.get('/menu', async (c) => {
       ...producto,
       variantes: variantes.filter((variante) => variante.grupo === 1),
       variantesSecundarias: variantes.filter((variante) => variante.grupo === 2),
+      gruposVariantesExtra: gruposVariantesExtra(variantes, producto.titulosVariantesExtra),
       ingredientes,
       agregados,
       agregadosPrimarios: agregados.filter((agregado) => agregado.grupo === 1),
