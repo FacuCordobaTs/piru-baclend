@@ -112,7 +112,8 @@ async function main() {
       })
       build.onLoad({ filter: /.*/, namespace: 'sitio' }, (args) => ({
         contents: entrada.archivos[args.path],
-        loader: args.path.endsWith('.tsx') ? 'tsx' : 'ts',
+        // Los .js son scripts de un proyecto HTML (ya envueltos en una función) o JS propio.
+        loader: args.path.endsWith('.tsx') ? 'tsx' : args.path.endsWith('.js') ? 'js' : 'ts',
       }))
       build.onLoad({ filter: /.*/, namespace: 'lucide' }, () => ({ contents: lucideReducido(entrada.lucide ?? []), loader: 'js' }))
       build.onLoad({ filter: /.*/, namespace: 'sitio-asset' }, (args) => ({

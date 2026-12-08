@@ -67,14 +67,15 @@ export function createOperadorRoute(deps: Partial<Dependencias> = {}) {
     const sitio = await buscarSitio(clave)
     if (!sitio) return c.json({ error: 'Sitio no encontrado' }, 404)
     const metodo = c.req.method
-    const cuerpo = metodo === 'GET' || metodo === 'HEAD' ? undefined : await c.req.text()
+    // Binario: los assets llegan como multipart (FormData) y tienen que pasar intactos.
+    const cuerpo = metodo === 'GET' || metodo === 'HEAD' ? undefined : await c.req.arrayBuffer()
     const res = await internas.request(`/api/sitios/${sitio.id}${resto}`, {
       method: metodo,
       headers: {
         Authorization: `Bearer ${sesionSitios(sitio.restauranteId)}`,
-        ...(cuerpo ? { 'Content-Type': c.req.header('Content-Type') ?? 'application/json' } : {}),
+        ...(cuerpo?.byteLength ? { 'Content-Type': c.req.header('Content-Type') ?? 'application/json' } : {}),
       },
-      body: cuerpo || undefined,
+      body: cuerpo?.byteLength ? cuerpo : undefined,
     })
     if (escribe) registrar(`[operador] ${metodo} ${sitio.slug}${resto || ''} → ${res.status}`)
     return new Response(res.body, {
@@ -93,7 +94,10 @@ export function createOperadorRoute(deps: Partial<Dependencias> = {}) {
     .get('/sitios/:sitio/versiones', (c) => reenviar(c, '/versiones', false))
     .post(`/sitios/:sitio${vid}/publicar`, (c) => reenviar(c, `/versiones/${c.req.param('vid')}/publicar`, true))
     .post(`/sitios/:sitio${vid}/restaurar`, (c) => reenviar(c, `/versiones/${c.req.param('vid')}/restaurar`, true))
-    .get('/sitios/:sitio/guia.md', (c) => reenviar(c, '/guia.md', false))
+    .get('/sitios/:sitio/guia.md', (c) => reenviar(c, `/guia.md${c.req.query('formato') === 'agentes' ? '?formato=agentes' : ''}`, false))
+    // Assets (imágenes, fuentes, videos): subir uno (multipart con `archivo` y `path`) y sacar uno.
+    .post('/sitios/:sitio/assets', (c) => reenviar(c, '/assets', true))
+    .delete('/sitios/:sitio/assets/:aid{[0-9]+}', (c) => reenviar(c, `/assets/${c.req.param('aid')}`, true))
 }
 
 export const operadorRoute = createOperadorRoute()

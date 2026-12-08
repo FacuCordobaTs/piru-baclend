@@ -12,13 +12,16 @@ import { REGLAS_EDITOR, generarGuia } from './sitios-guia'
 import { PLANTILLA_POR_DEFECTO, PLANTILLAS_SITIO } from './sitios-plantillas'
 import { urlRetornoPedido } from './marketing-enlaces'
 import { normalizarMeta } from './sitios-meta'
+import { armarProyectoHtml, esProyectoHtml } from './sitios-html'
 
 describe('reglas del borrador', () => {
   test('acepta código y rechaza rutas, extensiones y tamaños inválidos', () => {
     expect(validarBorrador({ 'page.tsx': 'x', 'components/Hero.tsx': 'y', 'style.css': 'z' }).problemas).toEqual([])
-    for (const malo of [{ '../page.tsx': 'x' }, { '/page.tsx': 'x' }, { 'page.js': 'x' }, { 'assets/a.png': 'x' }, { 'a//b.ts': 'x' }, { 'page.tsx': 3 }])
+    // Un proyecto en HTML: index.html, .js y .css.
+    expect(validarBorrador({ 'index.html': '<body></body>', 'js/app.js': 'x', 'styles/a.css': 'y' }).problemas).toEqual([])
+    for (const malo of [{ '../page.tsx': 'x' }, { '/page.tsx': 'x' }, { 'page.php': 'x' }, { 'assets/a.png': 'x' }, { 'assets/videos/seg.ts': 'x' }, { 'a//b.ts': 'x' }, { 'page.tsx': 3 }])
       expect(validarBorrador(malo).problemas.length).toBeGreaterThan(0)
-    expect(validarBorrador({ 'page.tsx': 'x'.repeat(1_000_001) }).problemas[0].mensaje).toContain('1 MB')
+    expect(validarBorrador({ 'page.tsx': 'x'.repeat(3_000_001) }).problemas[0].mensaje).toContain('3 MB')
     expect(validarBorrador([]).problemas.length).toBe(1)
   })
 
@@ -37,6 +40,15 @@ describe('reglas del borrador', () => {
     const texto = readFileSync(editor, 'utf8')
     for (const p of [...PAQUETES_RUNTIME, ...PAQUETES_EMBEBIDOS, ...EXTENSIONES_CODIGO, ...Object.keys(TIPOS_ASSET)])
       expect(texto).toContain(`'${p}'`)
+  })
+
+  test('la copia del modo HTML del editor es igual a la del backend', () => {
+    const editor = new URL('../../../sitios/src/lib/sitioHtml.ts', import.meta.url)
+    if (!existsSync(editor)) return
+    const propio = readFileSync(new URL('./sitios-html.ts', import.meta.url), 'utf8')
+    // Sólo cambia el comentario de arriba (dónde está la otra copia).
+    const cuerpo = (t: string) => t.slice(t.indexOf('\nexport const ENTRADA_HTML ='))
+    expect(cuerpo(readFileSync(editor, 'utf8'))).toBe(cuerpo(propio))
   })
 })
 
@@ -201,7 +213,7 @@ describe('build', () => {
   }, 20_000)
 
   test('falla con archivo:línea y sin page.tsx', async () => {
-    expect(await construirSitio({ 'style.css': '' }, [])).toEqual({ ok: false, errores: ['Falta `page.tsx`'] })
+    expect(await construirSitio({ 'style.css': '' }, [])).toEqual({ ok: false, errores: ['Falta `page.tsx` (o `index.html` para un proyecto en HTML)'] })
     const r = await construirSitio({ 'page.tsx': 'import X from "./no-existe"\nexport default X' }, [])
     expect(r.ok).toBe(false)
     if (!r.ok) expect(r.errores[0]).toContain('no-existe')
@@ -451,5 +463,98 @@ describe('guía y editor visual', () => {
       base,
     )
     expect(c.esquemas).toEqual({ promo: { nombre: 'Promo', props: { titulo: { tipo: 'texto', etiqueta: 'Título' } } } })
+  })
+})
+
+describe('proyectos en HTML', () => {
+  const url = (p: string) => (p.startsWith('assets/') && !p.includes('falta') ? `/_piru/a/${p.slice(7, -4)}.png` : null)
+  const html = `<!doctype html><html lang="es" class="raiz"><head>
+<meta name="theme-color" id="tema" content="#000" /><meta name="viewport" content="x">
+<meta name="piru:checkout-acento" content="#FF6900"><meta name="piru:checkout-radio" content="14">
+<title>Mi local</title>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter&amp;display=swap">
+<link rel="stylesheet" href="./styles/main.css?v=3" media="print">
+<style>.gate{color:red}</style>
+<script>document.documentElement.classList.add("boot")</script>
+</head><body class="cerrado">
+<!-- comentario -->
+<img src="./assets/logo.png" alt="">
+<script>window.enBody = 1</script>
+<script type="text/template" id="t"><b>hola</b></script>
+<script defer src="./js/app.js?v=9"></script>
+</body></html>`
+  const proyecto = { 'index.html': html, 'styles/main.css': '.a{background:url("../assets/fondo.png")}', 'js/app.js': 'var x = "./assets/foto.png"; window.y = x', 'js/viejo.js': '' }
+
+  test('se reconoce por index.html sin page.tsx', () => {
+    expect(esProyectoHtml(proyecto)).toBe(true)
+    expect(esProyectoHtml({ ...proyecto, 'page.tsx': 'x' })).toBe(false)
+  })
+
+  test('traduce el documento: CSS en orden, scripts por fase, assets y checkout', () => {
+    const r = armarProyectoHtml(proyecto, url)
+    if (!r.ok) throw new Error(r.errores.join('\n'))
+    expect(r.scripts.map((s) => [s.fase, s.archivo])).toEqual([['head', null], ['body', null], ['defer', 'js/app.js']])
+    expect(r.scripts[0].linea).toBe(8)
+    const pagina = r.archivos['page.tsx']
+    expect(pagina.indexOf('./__piru/fuentes.css')).toBeLessThan(pagina.indexOf('./styles/main.css'))
+    expect(pagina.indexOf('./styles/main.css')).toBeLessThan(pagina.indexOf('./__piru/estilo-1.css'))
+    expect(r.archivos['__piru/fuentes.css']).toBe('@import url("https://fonts.googleapis.com/css2?family=Inter&display=swap");')
+    expect(r.archivos['__piru/script-3.js']).toContain('"/_piru/a/foto.png"')
+    expect(r.archivos['__piru/script-3.js'].startsWith('export default function () {')).toBe(true)
+    const doc = r.archivos['__piru/documento.ts']
+    expect(doc).toContain('/_piru/a/logo.png')
+    expect(doc).toContain('<b>hola</b>') // un <script> que no es JS queda en el HTML
+    expect(doc).not.toContain('comentario')
+    expect(doc).toContain('"acento": "#FF6900"')
+    expect(doc).toContain('"radio": 14')
+    expect(doc).not.toContain('viewport')
+    expect(r.assets).toEqual(['assets/logo.png', 'assets/foto.png'])
+    expect(r.avisos).toContain('js/viejo.js no se usa desde index.html')
+  })
+
+  test('rechaza lo que la CSP bloquearía', () => {
+    const casos: [string, string][] = [
+      ['<body><script src="https://cdn.x.com/a.js"></script></body>', 'otro sitio'],
+      ['<body><script type="module">import x from "y"</script></body>', 'type="module"'],
+      ['<body><button onclick="pedir()">x</button></body>', 'addEventListener'],
+      ['<body><script src="./no.js"></script></body>', 'no existe el script'],
+      ['<head><link rel="stylesheet" href="https://cdn.x.com/a.css"></head><body></body>', 'otro sitio'],
+      ['<p>sin body</p>', 'no tiene `<body>`'],
+    ]
+    for (const [texto, mensaje] of casos) {
+      const r = armarProyectoHtml({ 'index.html': texto }, url)
+      expect(r.ok).toBe(false)
+      if (!r.ok) expect(r.errores.join(' ')).toContain(mensaje)
+    }
+    const reservado = armarProyectoHtml({ 'index.html': '<body></body>', '__piru/x.js': '' }, url)
+    expect(reservado.ok).toBe(false)
+  })
+
+  test('el build lo compila, revisa los scripts con sus líneas y avisa lo que falta', async () => {
+    const assets = [{ path: 'assets/logo.png', sha: 'a'.repeat(64) }, { path: 'assets/fondo.png', sha: 'b'.repeat(64) }]
+    const r = await construirSitio(proyecto, assets)
+    if (!r.ok) throw new Error(r.errores.join('\n'))
+    expect(r.js).toContain('piru')
+    expect(r.css).toContain(`/_piru/a/${'b'.repeat(64)}.png`)
+    expect(r.assetsUsados.sort()).toEqual(['assets/fondo.png', 'assets/logo.png'])
+    expect(r.advertencias.join(' ')).toContain('"assets/foto.png" se usa en el código pero no está en assets/')
+
+    const malo = await construirSitio({ 'index.html': '<body>\n\n<script>\neval("1")</script></body>' }, [])
+    expect(malo).toEqual({ ok: false, errores: ['index.html:4:1 No se admite `eval`'] })
+    // Las librerías (UMD) pueden preguntar por globalThis o require.
+    const umd = await construirSitio({ 'index.html': '<body><script src="lib.js"></script></body>', 'lib.js': 'typeof require; globalThis.Lib = 1' }, [])
+    expect(umd.ok).toBe(true)
+  }, 20_000)
+
+  test('la guía de un proyecto HTML explica window.piru y cómo entregar', () => {
+    const archivos = { 'index.html': '<body></body>', 'js/piru.js': 'window.piru.pedir([])' }
+    const conCodigo = generarGuia({ nombre: 'Local', username: 'local', restaurante: {}, productos: [{ id: 1, nombre: 'Burger', precio: '1000.00' }], horarios: [], assets: [], contenido: '', archivos })
+    expect(conCodigo).toContain('window.piru')
+    expect(conCodigo).toContain('piru:reemplazar')
+    expect(conCodigo).toContain('ya está conectado con Piru en `js/piru.js`')
+    expect(conCodigo).toContain('**Burger** (id 1, sin categoría): $1.000')
+    expect(conCodigo).toContain('## 7. El código actual')
+    const agentes = generarGuia({ nombre: 'Local', username: 'local', restaurante: {}, productos: [], horarios: [], assets: [], contenido: '', archivos, conCodigo: false })
+    expect(agentes).not.toContain('## 7. El código actual')
   })
 })

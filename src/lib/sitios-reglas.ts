@@ -23,7 +23,8 @@ export const PAQUETES_RUNTIME = [
 /** Paquetes que se compilan dentro del bundle del sitio (tree-shaking). */
 export const PAQUETES_EMBEBIDOS = ['lucide-react'] as const
 
-export const EXTENSIONES_CODIGO = ['.tsx', '.ts', '.css'] as const
+/** `.html` y `.js`: proyectos hechos en HTML (`index.html`, sitios-html.ts). */
+export const EXTENSIONES_CODIGO = ['.tsx', '.ts', '.css', '.html', '.js'] as const
 
 export const TIPOS_ASSET: Record<string, string> = {
   '.png': 'image/png',
@@ -40,12 +41,12 @@ export const TIPOS_ASSET: Record<string, string> = {
 
 export const LIMITES = {
   archivos: 50,
-  /** Suma de los archivos de código, en bytes. */
-  codigoBytes: 1_000_000,
-  assets: 60,
+  /** Suma de los archivos de código, en bytes (un sitio en HTML trae su JS y sus datos legibles). */
+  codigoBytes: 3_000_000,
+  assets: 150,
   assetBytes: 8_000_000,
   /** Salida del build, comprimida con gzip. */
-  jsGzipBytes: 300_000,
+  jsGzipBytes: 450_000,
   cssGzipBytes: 100_000,
 } as const
 
@@ -71,7 +72,8 @@ export function pathValido(path: string): boolean {
 }
 
 export function esCodigo(path: string): boolean {
-  return (EXTENSIONES_CODIGO as readonly string[]).includes(extension(path))
+  // Lo que está en assets/ nunca es código (un video HLS trae segmentos .ts, por ejemplo).
+  return !path.startsWith('assets/') && (EXTENSIONES_CODIGO as readonly string[]).includes(extension(path))
 }
 
 export function esAsset(path: string): boolean {
@@ -97,7 +99,7 @@ export function validarBorrador(bruto: unknown): { borrador: Borrador; problemas
       continue
     }
     if (!esCodigo(path)) {
-      problemas.push({ archivo: path, mensaje: 'Sólo se admiten archivos .tsx, .ts y .css (los assets se suben aparte)' })
+      problemas.push({ archivo: path, mensaje: 'Sólo se admiten archivos .tsx, .ts, .css, .html y .js (los assets se suben aparte)' })
       continue
     }
     if (typeof contenido !== 'string') {
@@ -107,7 +109,7 @@ export function validarBorrador(bruto: unknown): { borrador: Borrador; problemas
     total += Buffer.byteLength(contenido)
     borrador[path] = contenido
   }
-  if (total > LIMITES.codigoBytes) problemas.push({ mensaje: 'El código supera 1 MB' })
+  if (total > LIMITES.codigoBytes) problemas.push({ mensaje: `El código supera ${LIMITES.codigoBytes / 1_000_000} MB` })
   return { borrador, problemas }
 }
 

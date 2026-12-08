@@ -9,6 +9,8 @@
  *   bun scripts/paginas.ts versiones sinatra            lista las versiones publicadas
  *   bun scripts/paginas.ts volver sinatra <versionId>   vuelve a publicar una versión anterior al instante
  *   bun scripts/paginas.ts guia sinatra [archivo.md]    baja la guía para Claude con datos y código reales
+ *   bun scripts/paginas.ts assets sinatra [carpeta] [--limpiar]  sube <carpeta>/assets (lo que cambió);
+ *                                                       --limpiar saca del borrador los que ya no están
  *
  * La clave sale de `OPERADOR_API_KEY` o de `~/.config/piru/operador-api-key` (nunca del repo).
  * `PIRU_API` cambia el backend (por defecto https://api.piru.app/api).
@@ -22,7 +24,7 @@ import path from 'node:path'
 
 const API = (process.env.PIRU_API || 'https://api.piru.app/api').replace(/\/$/, '')
 const META = '.piru-sitio.json'
-const EXTENSIONES = ['.tsx', '.ts', '.css']
+const EXTENSIONES = ['.tsx', '.ts', '.css', '.html', '.js']
 
 function clave(): string {
   const env = process.env.OPERADOR_API_KEY?.trim()
@@ -63,7 +65,8 @@ function leerCarpeta(raiz: string): Record<string, string> {
   const archivos: Record<string, string> = {}
   const recorrer = (dir: string) => {
     for (const nombre of readdirSync(dir)) {
-      if (nombre.startsWith('.') || nombre === 'node_modules') continue
+      // assets/ se sube aparte (`assets`): ahí un .ts puede ser un segmento de video, no código.
+      if (nombre.startsWith('.') || nombre === 'node_modules' || (dir === raiz && nombre === 'assets')) continue
       const completo = path.join(dir, nombre)
       if (statSync(completo).isDirectory()) recorrer(completo)
       else if (EXTENSIONES.includes(path.extname(nombre))) archivos[path.relative(raiz, completo).split(path.sep).join('/')] = readFileSync(completo, 'utf8')
@@ -136,6 +139,52 @@ switch (comando) {
     if (!extra || !/^\d+$/.test(extra)) salir('Uso: volver <sitio> <versionId> (los ids salen de "versiones")')
     await pedir('POST', `/sitios/${sitio}/versiones/${extra}/publicar`)
     console.log(`✓ Volvió a estar en vivo la versión con id ${extra}`)
+    break
+  }
+  case 'assets': {
+    // Sube lo que haya en <carpeta>/assets que no esté subido igual (mismo path y contenido).
+    // Con --limpiar, saca del borrador los assets que ya no están en la carpeta.
+    const limpiar = process.argv.includes('--limpiar')
+    const raiz = path.join(carpeta, 'assets')
+    if (!existsSync(raiz)) salir(`No hay carpeta assets/ en ${carpeta}`)
+    const { json } = await pedir('GET', `/sitios/${sitio}`)
+    const remotos = new Map<string, { id: number; sha: string }>((json.assets ?? []).map((a: any) => [a.path, { id: a.id, sha: a.sha }]))
+    const locales: string[] = []
+    const recorrer = (dir: string) => {
+      for (const nombre of readdirSync(dir)) {
+        if (nombre.startsWith('.')) continue
+        const completo = path.join(dir, nombre)
+        if (statSync(completo).isDirectory()) recorrer(completo)
+        else locales.push(path.relative(carpeta, completo).split(path.sep).join('/'))
+      }
+    }
+    recorrer(raiz)
+    let subidos = 0
+    for (const ruta of locales) {
+      if (!/\.(png|jpe?g|webp|avif|gif|svg|woff2|mp4|webm)$/i.test(ruta)) {
+        console.warn(`  ! ${ruta}: tipo no admitido (se saltea)`)
+        continue
+      }
+      const bytes = readFileSync(path.join(carpeta, ...ruta.split('/')))
+      const sha = new Bun.CryptoHasher('sha256').update(bytes).digest('hex')
+      if (remotos.get(ruta)?.sha === sha) continue
+      const form = new FormData()
+      form.append('path', ruta)
+      form.append('archivo', new Blob([bytes]), path.basename(ruta))
+      const res = await fetch(`${API}/operador/sitios/${sitio}/assets`, { method: 'POST', headers: { Authorization: `Bearer ${clave()}` }, body: form })
+      if (!res.ok) salir(`${ruta} → ${res.status}: ${(await res.text()).slice(0, 300)}`)
+      subidos++
+      console.log(`  ↑ ${ruta}`)
+    }
+    let sacados = 0
+    if (limpiar)
+      for (const [ruta, { id }] of remotos)
+        if (!locales.includes(ruta)) {
+          await pedir('DELETE', `/sitios/${sitio}/assets/${id}`)
+          sacados++
+          console.log(`  − ${ruta}`)
+        }
+    console.log(`✓ Assets: ${subidos} subidos, ${locales.length - subidos} ya estaban${limpiar ? `, ${sacados} sacados del borrador` : ''}`)
     break
   }
   case 'guia': {

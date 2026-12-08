@@ -106,4 +106,31 @@ describe('canal de operador de Páginas', () => {
       '[operador] POST sinatra/versiones/107/restaurar → 200',
     ])
   })
+
+  test('sube un asset (multipart, binario intacto) y saca otro', async () => {
+    const internasRecibidas: { path: string; method: string; tipo: string; bytes: number[] }[] = []
+    const internas = new Hono().all('/api/sitios/*', async (c) => {
+      const tipo = c.req.header('Content-Type') ?? ''
+      let bytes: number[] = []
+      if (tipo.startsWith('multipart/')) {
+        const form = await c.req.formData()
+        bytes = [...new Uint8Array(await (form.get('archivo') as File).arrayBuffer())]
+        expect(form.get('path')).toBe('assets/logo.png')
+      }
+      internasRecibidas.push({ path: c.req.path, method: c.req.method, tipo, bytes })
+      return c.json({ ok: true })
+    })
+    const log: string[] = []
+    const ruta = createOperadorRoute({ buscarSitio: async () => ({ id: 17, restauranteId: 58, slug: 'sinatra' }), internas, registrar: (m) => log.push(m) })
+    const form = new FormData()
+    form.append('path', 'assets/logo.png')
+    form.append('archivo', new Blob([new Uint8Array([0, 255, 137, 80])]), 'logo.png')
+    const subida = await ruta.request('/sitios/sinatra/assets', { method: 'POST', body: form, headers: { Authorization: `Bearer ${CLAVE}` } })
+    expect(subida.status).toBe(200)
+    const borrado = await ruta.request('/sitios/sinatra/assets/9', { method: 'DELETE', headers: { Authorization: `Bearer ${CLAVE}` } })
+    expect(borrado.status).toBe(200)
+    expect(internasRecibidas.map((l) => [l.method, l.path])).toEqual([['POST', '/api/sitios/17/assets'], ['DELETE', '/api/sitios/17/assets/9']])
+    expect(internasRecibidas[0].bytes).toEqual([0, 255, 137, 80])
+    expect(log).toEqual(['[operador] POST sinatra/assets → 200', '[operador] DELETE sinatra/assets/9 → 200'])
+  })
 })

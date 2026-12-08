@@ -786,6 +786,8 @@ export function createSitiosRoute(deps: Partial<Dependencias> = {}) {
           assets: assets.map((a) => a.path),
           contenido: contenidoGuia,
           archivos: borrador,
+          // `?formato=agentes`: sin el código, para el AGENTS.md del .zip del proyecto.
+          conCodigo: c.req.query('formato') !== 'agentes',
         })
         return c.body(md, 200, {
           'Content-Type': 'text/markdown; charset=utf-8',

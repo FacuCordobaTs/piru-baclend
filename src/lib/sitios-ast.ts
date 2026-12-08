@@ -13,15 +13,28 @@ import { esImportRelativo, importPermitido } from './sitios-reglas'
 export type ErrorAst = { archivo: string; linea: number; columna: number; mensaje: string }
 
 const IDENTIFICADORES_PROHIBIDOS = new Set(['eval', 'process', 'Bun', 'require', 'Deno', 'globalThis'])
+const PERMITIDOS_EN_SCRIPT = new Set(['process', 'require', 'globalThis', 'Deno', 'Bun'])
 
 type Nodo = { type: string; loc?: { start: { line: number; column: number } } | null; [k: string]: unknown }
 
-export function chequearAst(archivo: string, codigo: string, opciones: { entrada?: boolean } = {}): ErrorAst[] {
+export function chequearAst(
+  archivo: string,
+  codigo: string,
+  opciones: {
+    entrada?: boolean
+    /** Script común de un proyecto HTML (sin import/export): se lee como JavaScript de navegador. */
+    script?: boolean
+    /** Línea de `index.html` donde empieza un script en línea, para que los errores apunten ahí. */
+    lineaInicial?: number
+  } = {},
+): ErrorAst[] {
   const errores: ErrorAst[] = []
+  const desplazamiento = (opciones.lineaInicial ?? 1) - 1
+  const esJs = opciones.script || archivo.endsWith('.js') || archivo.endsWith('.html')
   const error = (nodo: Nodo | null | undefined, mensaje: string) =>
     errores.push({
       archivo,
-      linea: nodo?.loc?.start.line ?? 1,
+      linea: (nodo?.loc?.start.line ?? 1) + desplazamiento,
       columna: (nodo?.loc?.start.column ?? 0) + 1,
       mensaje,
     })
@@ -29,16 +42,18 @@ export function chequearAst(archivo: string, codigo: string, opciones: { entrada
   let ast: Nodo
   try {
     ast = parse(codigo, {
-      sourceType: 'module',
+      sourceType: opciones.script ? 'script' : 'module',
       sourceFilename: archivo,
-      plugins: archivo.endsWith('.tsx') ? ['typescript', 'jsx'] : ['typescript'],
+      plugins: esJs ? [] : archivo.endsWith('.tsx') ? ['typescript', 'jsx'] : ['typescript'],
       errorRecovery: false,
+      // En un script común un `return` suelto es un error del navegador igual que acá.
+      allowReturnOutsideFunction: false,
     }) as unknown as Nodo
   } catch (e) {
     const err = e as { message?: string; loc?: { line: number; column: number } }
     errores.push({
       archivo,
-      linea: err.loc?.line ?? 1,
+      linea: (err.loc?.line ?? 1) + desplazamiento,
       columna: (err.loc?.column ?? 0) + 1,
       mensaje: `Error de sintaxis: ${(err.message ?? '').replace(/\s*\(\d+:\d+\)$/, '')}`,
     })
@@ -94,6 +109,9 @@ export function chequearAst(archivo: string, codigo: string, opciones: { entrada
       case 'Identifier': {
         const nombre = nodo.name as string
         if (!IDENTIFICADORES_PROHIBIDOS.has(nombre)) break
+        // Las librerías de un proyecto HTML (UMD) preguntan por `globalThis`, `require` o `process`:
+        // en el navegador no dan acceso a nada que `window` no dé. `eval` sigue prohibido.
+        if (opciones.script && PERMITIDOS_EN_SCRIPT.has(nombre)) break
         // `obj.process` o `{ process: 1 }` no son referencias al global.
         const esPropiedad =
           padre &&

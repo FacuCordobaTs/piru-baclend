@@ -1,6 +1,8 @@
 import { PLANTILLA_INICIAL } from './sitios-plantilla'
 import { TIPOS_SDK } from './sitios-sdk-tipos.generado'
 import { TIPOS_ASSET, type Borrador } from './sitios-reglas'
+import { esProyectoHtml } from './sitios-html'
+import { generarGuiaHtml } from './sitios-guia-html'
 
 /**
  * Guía para Claude (docs/PAGINAS_PROPIAS.md, §16): el `.md` que el dueño descarga y le pasa a Claude
@@ -82,6 +84,8 @@ type DatosGuia = {
   contenido: string
   /** El código actual del borrador. Sin él, la guía muestra la plantilla inicial. */
   archivos?: Borrador
+  /** `false`: sin el código (va dentro del .zip del proyecto, como AGENTS.md). Por defecto, con. */
+  conCodigo?: boolean
 }
 
 const CAMPOS_LOCAL = [
@@ -159,6 +163,12 @@ export function imagenesDeGuia(datos: Pick<DatosGuia, 'restaurante' | 'productos
 }
 
 export function generarGuia(datos: DatosGuia): string {
+  // Un proyecto hecho en HTML tiene su propia guía (window.piru en vez del SDK de React).
+  if (datos.archivos && esProyectoHtml(datos.archivos))
+    return generarGuiaHtml(
+      { nombre: datos.nombre, username: datos.username, productos: datos.productos, assets: datos.assets, archivos: datos.archivos },
+      { conCodigo: datos.conCodigo !== false },
+    )
   const local = Object.fromEntries(CAMPOS_LOCAL.filter((c) => datos.restaurante[c] !== undefined).map((c) => [c, datos.restaurante[c]]))
   const extensionesAsset = Object.keys(TIPOS_ASSET).join(', ')
   const proyecto = datos.archivos && Object.keys(datos.archivos).length ? datos.archivos : PLANTILLA_INICIAL

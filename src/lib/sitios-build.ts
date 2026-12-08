@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto'
 import { parse } from '@babel/parser'
 import { chequearAst, formatearErrorAst } from './sitios-ast'
+import { CARPETA_GENERADA, ENTRADA_HTML, armarProyectoHtml, esProyectoHtml } from './sitios-html'
 import {
   LIMITES,
   encontrarArchivo,
@@ -74,7 +75,7 @@ function recorrerImports(borrador: Borrador, assets: Map<string, AssetBuild>): G
     try {
       ast = parse(borrador[archivo], {
         sourceType: 'module',
-        plugins: archivo.endsWith('.tsx') ? ['typescript', 'jsx'] : ['typescript'],
+        plugins: archivo.endsWith('.js') ? [] : archivo.endsWith('.tsx') ? ['typescript', 'jsx'] : ['typescript'],
       }) as never
     } catch {
       return // el chequeo de AST ya reporta el error de sintaxis
@@ -113,8 +114,11 @@ export function armarCss(
   borrador: Borrador,
   assets: Map<string, AssetBuild>,
   usados: Set<string>,
-): { css: string; errores: string[] } {
+  /** Proyecto HTML: un asset que falta queda como estaba (el navegador lo ignora) y se avisa. */
+  opciones: { tolerante?: boolean } = {},
+): { css: string; errores: string[]; avisos: string[] } {
   const errores: string[] = []
+  const avisos: string[] = []
   const importsExternos: string[] = []
   const incluidos = new Set<string>()
   const existe = (p: string) => Object.hasOwn(borrador, p) || assets.has(p)
@@ -150,7 +154,8 @@ export function armarCss(
       const ruta = resolverRelativo(archivo, destino)
       const asset = ruta && existe(ruta) ? assets.get(ruta) : undefined
       if (!asset) {
-        errores.push(`${archivo}: no existe "${destino}"`)
+        if (opciones.tolerante) avisos.push(`${archivo}: no está subido "${destino}" (queda sin cargar)`)
+        else errores.push(`${archivo}: no existe "${destino}"`)
         return original
       }
       usados.add(asset.path)
@@ -160,7 +165,7 @@ export function armarCss(
   }
 
   const cuerpo = archivos.map(procesar).join('\n')
-  return { css: [...new Set(importsExternos), cuerpo].filter(Boolean).join('\n'), errores }
+  return { css: [...new Set(importsExternos), cuerpo].filter(Boolean).join('\n'), errores, avisos }
 }
 
 export async function construirSitio(
@@ -168,21 +173,38 @@ export async function construirSitio(
   assetsSitio: AssetBuild[],
   opciones: { timeoutMs?: number } = {},
 ): Promise<ResultadoBuild> {
-  if (!Object.hasOwn(borrador, 'page.tsx')) return { ok: false, errores: ['Falta `page.tsx`'] }
-
+  const assets = new Map(assetsSitio.map((a) => [a.path, a]))
+  const original = borrador
+  let html: { avisos: string[]; assets: string[] } | null = null
   const errores: string[] = []
+
+  // Proyecto en HTML (index.html sin page.tsx): se traduce a una página de Páginas (sitios-html.ts).
+  // Los scripts se revisan con su código y sus líneas originales, antes de envolverlos.
+  if (esProyectoHtml(borrador)) {
+    const proyecto = armarProyectoHtml(borrador, (p) => (assets.has(p) ? urlAsset(assets.get(p)!) : null))
+    if (!proyecto.ok) return { ok: false, errores: proyecto.errores }
+    for (const s of proyecto.scripts)
+      errores.push(...chequearAst(s.archivo ?? ENTRADA_HTML, s.codigo, { script: true, lineaInicial: s.linea }).map(formatearErrorAst))
+    if (errores.length) return { ok: false, errores }
+    borrador = proyecto.archivos
+    html = { avisos: proyecto.avisos, assets: proyecto.assets }
+  }
+
+  if (!Object.hasOwn(borrador, 'page.tsx')) return { ok: false, errores: [`Falta \`page.tsx\` (o \`${ENTRADA_HTML}\` para un proyecto en HTML)`] }
+
   for (const [archivo, codigo] of Object.entries(borrador)) {
-    if (archivo.endsWith('.css')) continue
+    if (archivo.endsWith('.css') || archivo.endsWith('.html')) continue
+    // Los scripts de un proyecto HTML ya se revisaron arriba.
+    if (html && archivo.startsWith(`${CARPETA_GENERADA}/script-`)) continue
     errores.push(...chequearAst(archivo, codigo, { entrada: archivo === 'page.tsx' }).map(formatearErrorAst))
   }
   if (errores.length) return { ok: false, errores }
 
-  const assets = new Map(assetsSitio.map((a) => [a.path, a]))
   const grafo = recorrerImports(borrador, assets)
   if (grafo.errores.length) return { ok: false, errores: grafo.errores }
 
-  const usados = new Set(grafo.assets)
-  const { css, errores: erroresCss } = armarCss(grafo.css, borrador, assets, usados)
+  const usados = new Set([...grafo.assets, ...(html?.assets ?? [])])
+  const { css, errores: erroresCss, avisos: avisosCss } = armarCss(grafo.css, borrador, assets, usados, { tolerante: !!html })
   if (erroresCss.length) return { ok: false, errores: erroresCss }
 
   // Sólo viajan al subproceso los archivos alcanzables desde page.tsx; el CSS va vacío porque ya
@@ -232,8 +254,11 @@ export async function construirSitio(
     if (cssGzip > LIMITES.cssGzipBytes)
       return { ok: false, errores: [`El CSS pesa ${Math.round(cssGzip / 1000)} KB comprimido (máximo ${LIMITES.cssGzipBytes / 1000} KB)`] }
   }
-  for (const path of Object.keys(borrador))
-    if (!grafo.orden.includes(path) && !grafo.css.includes(path)) advertencias.push(`${path} no se usa desde page.tsx`)
+  advertencias.push(...avisosCss)
+  if (html) advertencias.push(...html.avisos)
+  else
+    for (const path of Object.keys(original))
+      if (!grafo.orden.includes(path) && !grafo.css.includes(path)) advertencias.push(`${path} no se usa desde page.tsx`)
 
   return {
     ok: true,
