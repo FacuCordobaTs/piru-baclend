@@ -35,6 +35,7 @@ import {
   type ClienteTanda,
   type ItemPedidoTanda,
   type LocalTanda,
+  type MensajeFijo,
   type MensajePlanificado,
   type PedidoTanda,
   type ProductoTanda,
@@ -87,9 +88,14 @@ import {
   fechaAr,
   finDelPlan,
   inicioDelPlan,
+  diasEntre,
+  fijosDelDia,
   planVencido,
   POR_DIA_MAXIMO,
+  TEXTO_GUION_MAXIMO,
   tocaArmarHoy,
+  vistaPreviaDelPlan,
+  type GuionPlan,
 } from '../lib/recompra-automatica'
 
 const MS_HORA = 60 * 60 * 1000
@@ -435,12 +441,25 @@ async function envioDeTandas(db: Db, restauranteId: number, tandas: { alcance: A
     t.sucursalId != null ? porId.get(t.sucursalId) : undefined,
   )
 }
-const automaticaSchema = z.object({
+const ritmoSchema = z.object({
   porDia: z.number().int().min(1).max(POR_DIA_MAXIMO),
   dias: z.number().int().min(1).max(DIAS_MAXIMO),
   presupuestoPorDia: z.number().min(0).max(10_000_000),
   alcance: z.enum(['todo', 'local', 'sucursal']).optional().nullable(),
   sucursalId: z.number().int().positive().optional().nullable(),
+})
+const ANGULOS = ['segunda', 'su_dia', 'a_tiempo', 'lo_de_siempre', 'vip', 'extranamos', 'novedad', 'puntos'] as const
+const automaticaSchema = ritmoSchema.extend({
+  // Los mensajes que el dueño revisó en la vista previa. `inicio` es el primer día de esa vista
+  // previa: si se activa después de las 20, el plan arranca mañana y el guion se corre.
+  guion: z.object({
+    inicio: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
+    dias: z.array(z.array(z.object({
+      clienteId: z.number().int().positive(),
+      angulo: z.enum(ANGULOS),
+      texto: z.string().trim().min(1).max(TEXTO_GUION_MAXIMO),
+    })).max(POR_DIA_MAXIMO)).max(DIAS_MAXIMO),
+  }).optional().nullable(),
 })
 const idsSchema = z.object({ id: z.coerce.number().int().positive(), mid: z.coerce.number().int().positive() })
 
@@ -457,7 +476,7 @@ async function armarTanda(
   punto: PuntoEnvio,
   anclaje: NonNullable<ReturnType<typeof anclajePublico>>,
   { cantidad, presupuesto }: { cantidad: number; presupuesto: number },
-  opciones: { automaticaId?: number; enviarSola?: boolean } = {},
+  opciones: { automaticaId?: number; enviarSola?: boolean; fijos?: ReadonlyMap<number, MensajeFijo> } = {},
 ): Promise<number> {
   await asegurarCampanasMaestras(db, restauranteId)
   const ahora = Date.now()
@@ -483,6 +502,7 @@ async function armarTanda(
       productos: ctx.base.catalogo,
       semilla: id * 7919 + restauranteId,
       ahora,
+      fijos: opciones.fijos,
     })
     let asignado = 0
     for (const [orden, m] of plan.entries()) {
@@ -600,6 +620,52 @@ export function crearRecompraTandasRoute() {
     return c.json({ success: true, data: await leerAutomaticas(db, c.user.id) })
   })
 
+  // Antes de activar: los mensajes que saldrían cada día, para revisarlos y cambiarlos.
+  route.post('/automaticas/vista-previa', zValidator('json', ritmoSchema), async (c: any) => {
+    const restauranteId = c.user.id as number
+    const datos = c.req.valid('json') as z.infer<typeof ritmoSchema>
+    const ctx = await contexto(db, restauranteId)
+    if (!ctx) return c.json({ success: false, message: 'Local no encontrado' }, 404)
+    const resuelto = resolverPunto(ctx.puntos, { alcance: datos.alcance, sucursalId: datos.sucursalId })
+    if ('error' in resuelto) {
+      const { status, code, message } = resuelto.error
+      return c.json({ success: false, code, message }, status)
+    }
+    const inicio = inicioDelPlan()
+    const dias = vistaPreviaDelPlan({
+      elegibles: ctx.elegiblesDe(resuelto.punto).perfiles,
+      porDia: datos.porDia,
+      dias: datos.dias,
+      inicio,
+      presupuestoPorDia: datos.presupuestoPorDia,
+      local: ctx.localTanda,
+      productos: ctx.base.catalogo,
+      semilla: restauranteId * 7919 + diasEntre('2026-01-01', inicio),
+    })
+    return c.json({
+      success: true,
+      data: {
+        inicio,
+        localNombre: ctx.local.nombre,
+        dias: dias.map((d) => ({
+          fecha: d.fecha,
+          mensajes: d.mensajes.map(({ m, texto, opciones }) => ({
+            clienteId: m.perfil.cliente.id,
+            clienteNombre: m.perfil.cliente.nombre,
+            segmento: m.perfil.segmento,
+            angulo: m.angulo,
+            texto,
+            beneficio: m.beneficioEtiqueta,
+            lineaBeneficio: m.linea,
+            imagenUrl: m.imagenUrl,
+            motivo: m.motivos[0] ?? null,
+            opciones,
+          })),
+        })),
+      },
+    })
+  })
+
   route.post('/automaticas', zValidator('json', automaticaSchema), async (c: any) => {
     const restauranteId = c.user.id as number
     const datos = c.req.valid('json') as z.infer<typeof automaticaSchema>
@@ -623,6 +689,17 @@ export function crearRecompraTandasRoute() {
       punto.sucursalId != null ? eq(AutomaticaTable.sucursalId, punto.sucursalId) : isNull(AutomaticaTable.sucursalId),
     )).limit(1)
     if (vigentes.length) return c.json({ success: false, code: 'ya_hay', message: 'Ese número ya tiene un piloto automático. Terminalo para armar otro.' }, 409)
+    const inicio = inicioDelPlan()
+    let guion: GuionPlan | null = null
+    if (datos.guion?.dias.length) {
+      // La vista previa pudo armarse de día y activarse de noche: se descartan los días que ya no entran.
+      const corrimiento = Math.max(0, diasEntre(datos.guion.inicio, inicio))
+      guion = {
+        v: 1,
+        dias: datos.guion.dias.slice(corrimiento, corrimiento + datos.dias).map((dia) =>
+          dia.slice(0, datos.porDia).map((m) => ({ c: m.clienteId, a: m.angulo, t: m.texto }))),
+      }
+    }
     const [insert] = await db.insert(AutomaticaTable).values({
       restauranteId,
       alcance: punto.alcance,
@@ -631,7 +708,8 @@ export function crearRecompraTandasRoute() {
       porDia: datos.porDia,
       dias: datos.dias,
       presupuestoPorDia: datos.presupuestoPorDia.toFixed(2),
-      inicio: inicioDelPlan(),
+      inicio,
+      guion,
     })
     // Si todavía es de día, la primera tanda sale hoy mismo.
     await armarDiaAutomatica(db, Number(insert.insertId)).catch((error) => {
@@ -1157,7 +1235,7 @@ async function armarDiaAutomatica(db: Db, planId: number) {
       cantidad,
       // El presupuesto del día es para el ritmo completo: si hoy salen menos, se achica parejo.
       presupuesto: Math.round((Number(plan.presupuestoPorDia) * cantidad) / plan.porDia),
-    }, { automaticaId: planId, enviarSola: true })
+    }, { automaticaId: planId, enviarSola: true, fijos: fijosDelDia(plan, hoy) })
   }
   // Lo pendiente de días anteriores sigue saliendo solo.
   await db.update(TandaTable).set({ envioVinculadoAt: new Date() })

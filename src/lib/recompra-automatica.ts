@@ -6,6 +6,18 @@
 // escritura vive en routes/recompra-tandas.ts.
 
 import { LIMITE_DIARIO_VINCULADO } from './whatsapp-vinculado'
+import {
+  opcionesDeTexto,
+  planificarTanda,
+  textoEditable,
+  type Angulo,
+  type LocalTanda,
+  type MensajeFijo,
+  type MensajePlanificado,
+  type OpcionTexto,
+  type PerfilTanda,
+  type ProductoTanda,
+} from './recompra-tandas'
 
 export type EstadoAutomatica = 'activa' | 'pausada' | 'terminada'
 
@@ -111,5 +123,101 @@ export function calendarioDelPlan(
       enviados,
       total: Math.max(enviados, armados),
     } satisfies DiaCalendario
+  })
+}
+
+// ─── Los mensajes del plan, antes de activarlo ──────────────────────────────────────────────────
+//
+// Antes de activar, el dueño ve los mensajes de cada día y puede cambiar cualquiera. Lo que deja es
+// el guion del plan: por día, a quién y con qué texto. El día que le toca, esos clientes entran
+// primero (si siguen siendo elegibles: el que pidió en el medio ya no recibe nada) y salen con su
+// texto; el beneficio se decide ese día y se completa donde está la marca.
+
+/** Largo máximo del texto de un mensaje (sin el link). */
+export const TEXTO_GUION_MAXIMO = 1200
+
+export interface MensajeGuion {
+  /** Cliente. */
+  c: number
+  /** Ángulo con el que se escribió (decide qué deja armado el link). */
+  a: Angulo
+  /** Texto sin el link, con la marca del beneficio. */
+  t: string
+}
+
+/** El guion guardado en `recompra_automatica.guion`: `dias[i]` es el día `inicio + i`. */
+export interface GuionPlan {
+  v: 1
+  dias: MensajeGuion[][]
+}
+
+/** Los mensajes fijos del día `fecha` de un plan, por cliente. */
+export function fijosDelDia(
+  plan: { inicio: string; guion: unknown },
+  fecha: string,
+): Map<number, MensajeFijo> {
+  const guion = plan.guion as GuionPlan | null
+  const dia = guion?.v === 1 && Array.isArray(guion.dias) ? guion.dias[diasEntre(plan.inicio, fecha)] : null
+  const mapa = new Map<number, MensajeFijo>()
+  for (const m of Array.isArray(dia) ? dia : []) {
+    if (m && Number.isInteger(m.c) && typeof m.t === 'string' && m.t.trim()) {
+      mapa.set(m.c, { angulo: m.a, texto: m.t.slice(0, TEXTO_GUION_MAXIMO) })
+    }
+  }
+  return mapa
+}
+
+export interface DiaVistaPrevia {
+  fecha: string
+  mensajes: Array<{ m: MensajePlanificado; texto: string; opciones: OpcionTexto[] }>
+}
+
+/**
+ * Cómo saldría el plan si se activa ahora: día por día, los clientes que tocarían y su mensaje.
+ * Un cliente aparece en un solo día. Si la base no alcanza, los últimos días quedan más cortos (y el
+ * día que llegan se completan con los que se vuelvan elegibles).
+ */
+export function vistaPreviaDelPlan(params: {
+  elegibles: PerfilTanda[]
+  porDia: number
+  dias: number
+  inicio: string
+  presupuestoPorDia: number
+  local: LocalTanda
+  productos: Map<number, ProductoTanda>
+  semilla: number
+}): DiaVistaPrevia[] {
+  let restantes = params.elegibles
+  return Array.from({ length: params.dias }, (_, i) => {
+    const fecha = sumarDias(params.inicio, i)
+    // Mediodía de Argentina de ese día: el ángulo "su día" depende del día de la semana.
+    const ahora = Date.parse(`${fecha}T12:00:00-03:00`)
+    const plan = restantes.length
+      ? planificarTanda({
+        elegibles: restantes,
+        cantidad: params.porDia,
+        presupuesto: params.presupuestoPorDia,
+        local: params.local,
+        productos: params.productos,
+        semilla: params.semilla + i * 104_729,
+        ahora,
+      })
+      : []
+    const usados = new Set(plan.map((m) => m.perfil.cliente.id))
+    restantes = restantes.filter((p) => !usados.has(p.cliente.id))
+    return {
+      fecha,
+      mensajes: plan.map((m, j) => ({
+        m,
+        texto: textoEditable(m),
+        opciones: opcionesDeTexto({
+          m,
+          local: params.local,
+          productos: params.productos,
+          ahora,
+          semilla: params.semilla + i * 7919 + j * 31,
+        }),
+      })),
+    }
   })
 }

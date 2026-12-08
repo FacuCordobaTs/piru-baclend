@@ -2510,6 +2510,8 @@ export const recompraAutomatica = mysqlTable("recompra_automatica", {
   // Primer día del plan y último día en que se armó su tanda (fechas de Argentina, YYYY-MM-DD).
   inicio: varchar("inicio", { length: 10 }).notNull(),
   ultimoDiaArmado: varchar("ultimo_dia_armado", { length: 10 }),
+  // Los mensajes que el dueño revisó antes de activar, por día (lib/recompra-automatica.ts, GuionPlan).
+  guion: json("guion"),
   estado: mysqlEnum("estado", ["activa", "pausada", "terminada"]).default("activa").notNull(),
   createdAt: timestamp("created_at").defaultNow().notNull(),
   updatedAt: timestamp("updated_at").defaultNow().onUpdateNow().notNull(),

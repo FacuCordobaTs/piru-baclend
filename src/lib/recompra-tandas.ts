@@ -608,9 +608,23 @@ export interface MensajePlanificado {
   productoDestino: number | null
   imagenUrl: string | null
   motivos: string[]
+  /**
+   * El texto que escribió (o eligió) el dueño en la vista previa del piloto automático, sin el link.
+   * `MARCA_BENEFICIO` marca dónde va la línea del beneficio, que se completa al armar el día.
+   */
+  textoFijo?: string
 }
 
-function angulosPosibles(p: PerfilTanda, local: LocalTanda, hoy: number): Angulo[] {
+/** Dónde va el beneficio en un texto editado: se completa con el beneficio real del día que sale. */
+export const MARCA_BENEFICIO = '{beneficio}'
+
+/** Un mensaje que el dueño dejó escrito para un cliente: entra primero en su día, con su texto. */
+export interface MensajeFijo {
+  angulo: Angulo
+  texto: string
+}
+
+export function angulosPosibles(p: PerfilTanda, local: LocalTanda, hoy: number): Angulo[] {
   const lista: Angulo[] = []
   if (local.puntos && p.cliente.puntos >= 50) lista.push('puntos')
   if (p.segmento === 'nuevo') return [...lista, 'segunda', ...(p.sugerido ? ['novedad' as const] : [])]
@@ -692,35 +706,37 @@ export function planificarTanda(params: {
   productos: Map<number, ProductoTanda>
   semilla: number
   ahora?: number
+  /**
+   * Los mensajes que el dueño dejó escritos (piloto automático), por cliente. Los que siguen
+   * siendo elegibles entran primero, con su texto; el resto de la tanda se completa como siempre.
+   */
+  fijos?: ReadonlyMap<number, MensajeFijo>
 }): MensajePlanificado[] {
   const ahora = params.ahora ?? Date.now()
   const hoy = diaAR(ahora)
-  const elegidos = elegirParaTanda(params.elegibles, params.cantidad)
+  const fijos = params.fijos ?? new Map<number, MensajeFijo>()
+  const conFijo = params.elegibles.filter((p) => fijos.has(p.cliente.id)).slice(0, params.cantidad)
+  const elegidos = [
+    ...conFijo,
+    ...elegirParaTanda(params.elegibles.filter((p) => !fijos.has(p.cliente.id)), params.cantidad - conFijo.length),
+  ]
   const asignaciones = asignarBeneficios(elegidos, params.local, params.presupuesto)
   const azar = rng(params.semilla)
   const v = new Variedad(azar)
 
   return elegidos.map((p, i) => {
     const a = asignaciones[i]
+    const fijo = fijos.get(p.cliente.id)
     const posibles = angulosPosibles(p, params.local, hoy)
-    // El ángulo menos usado en la tanda entre los que tienen sentido para este cliente.
-    const angulo = posibles.slice().sort((x, y) => v.cuenta(`ang:${x}`) - v.cuenta(`ang:${y}`))[0]
+    // El ángulo menos usado en la tanda entre los que tienen sentido para este cliente; con un texto
+    // fijo, el que eligió el dueño (si todavía tiene sentido: el link arma lo que el ángulo dice).
+    const angulo = fijo && posibles.includes(fijo.angulo)
+      ? fijo.angulo
+      : posibles.slice().sort((x, y) => v.cuenta(`ang:${x}`) - v.cuenta(`ang:${y}`))[0]
     v.sumar(`ang:${angulo}`)
 
     const fav = p.favorito?.producto ?? null
-    const ctx: Contexto = {
-      nombre: primerNombre(p.cliente.nombre),
-      local: params.local.nombre,
-      producto: fav?.nombre ?? 'lo de siempre',
-      dia: DIAS[hoy],
-      diaPlural: DIAS_PLURAL[hoy],
-      dias: p.diasDesdeUltimo,
-      tiempo: tiempo(p.diasDesdeUltimo),
-      carrito: textoCarrito(p.ultimoCarrito, params.productos),
-      pedidos: p.pedidos,
-      sugerido: p.sugerido?.nombre ?? '',
-      saldo: Math.trunc(p.cliente.puntos),
-    }
+    const ctx = contextoDe(p, params.local, params.productos, hoy)
     const gancho = v.elegir(`g-${angulo}`, GANCHOS[angulo])(ctx)
     let linea = lineaBeneficio(a.beneficio, v)
     if (!linea && params.local.puntos) linea = lineaPuntosSinBonus(p, params.local.puntos, v)
@@ -757,8 +773,82 @@ export function planificarTanda(params: {
       productoDestino,
       imagenUrl,
       motivos: motivosDe(p, a, angulo, params.local),
+      ...(fijo ? { textoFijo: fijo.texto } : {}),
     }
   })
+}
+
+function contextoDe(p: PerfilTanda, local: LocalTanda, productos: Map<number, ProductoTanda>, hoy: number): Contexto {
+  return {
+    nombre: primerNombre(p.cliente.nombre),
+    local: local.nombre,
+    producto: p.favorito?.producto.nombre ?? 'lo de siempre',
+    dia: DIAS[hoy],
+    diaPlural: DIAS_PLURAL[hoy],
+    dias: p.diasDesdeUltimo,
+    tiempo: tiempo(p.diasDesdeUltimo),
+    carrito: textoCarrito(p.ultimoCarrito, productos),
+    pedidos: p.pedidos,
+    sugerido: p.sugerido?.nombre ?? '',
+    saldo: Math.trunc(p.cliente.puntos),
+  }
+}
+
+/** El texto editable de un mensaje: el que se mandaría, sin el link y con el beneficio marcado. */
+export function textoEditable(m: Pick<MensajePlanificado, 'perfil' | 'saludo' | 'gancho' | 'linea' | 'cierre'>): string {
+  const nombre = primerNombre(m.perfil.cliente.nombre)
+  const cuerpo = m.linea ? `${m.gancho} ${MARCA_BENEFICIO}` : m.gancho
+  return `${m.saludo}${nombre ? ` ${nombre}` : ''}! 👋\n\n${cuerpo}\n\n${m.cierre}`
+}
+
+export interface OpcionTexto {
+  angulo: Angulo
+  texto: string
+}
+
+/**
+ * Otras formas de decirle lo mismo a un cliente, para que el dueño elija: cada gancho de cada ángulo
+ * que tiene sentido para él, con saludos y cierres variados. El beneficio va marcado igual que en
+ * el original, así ninguna opción promete algo distinto de lo que se le da.
+ */
+export function opcionesDeTexto(params: {
+  m: MensajePlanificado
+  local: LocalTanda
+  productos: Map<number, ProductoTanda>
+  ahora: number
+  semilla: number
+  maximo?: number
+}): OpcionTexto[] {
+  const { m } = params
+  const p = m.perfil
+  const hoy = diaAR(params.ahora)
+  const ctx = contextoDe(p, params.local, params.productos, hoy)
+  const v = new Variedad(rng(params.semilla))
+  const conCarrito = m.carrito.length > 1
+  const posibles = angulosPosibles(p, params.local, hoy)
+  // El ángulo del mensaje primero; después los demás, alternando para que haya variedad arriba.
+  const angulos = [m.angulo, ...posibles.filter((a) => a !== m.angulo)]
+  const colas = angulos.map((a) => GANCHOS[a].map((g) => ({ angulo: a, gancho: g(ctx) })))
+  const vistos = new Set([textoEditable(m)])
+  const salida: OpcionTexto[] = []
+  const maximo = params.maximo ?? 8
+  for (let ronda = 0; salida.length < maximo && colas.some((c) => c.length > ronda); ronda++) {
+    for (const cola of colas) {
+      const item = cola[ronda]
+      if (!item || salida.length >= maximo) continue
+      const texto = textoEditable({
+        perfil: p,
+        saludo: v.elegir('saludo', SALUDOS),
+        gancho: item.gancho,
+        linea: m.linea,
+        cierre: conCarrito && item.angulo === 'lo_de_siempre' ? v.elegir('cierre-carrito', CIERRES_CARRITO) : v.elegir('cierre', CIERRES),
+      })
+      if (vistos.has(texto)) continue
+      vistos.add(texto)
+      salida.push({ angulo: item.angulo, texto })
+    }
+  }
+  return salida
 }
 
 /**
@@ -766,11 +856,34 @@ export function planificarTanda(params: {
  * de la plantilla de Meta, que va en una sola línea: Meta rechaza saltos de línea en una variable.
  */
 export function componerTextos(m: MensajePlanificado, link: string): { texto: string; textoPlantilla: string } {
+  if (m.textoFijo != null) {
+    const texto = conBeneficio(m.textoFijo, m.linea)
+    // Para la plantilla de Meta: sin la primera línea si es el saludo (la plantilla ya saluda).
+    const lineas = texto.split('\n')
+    const sinSaludo = lineas.length > 1 && /^\s*¡/.test(lineas[0]) ? lineas.slice(1).join(' ') : texto
+    return { texto: `${texto}\n${link}`, textoPlantilla: sinSaludo.replace(/\s+/g, ' ').trim().slice(0, 900) }
+  }
   const nombre = primerNombre(m.perfil.cliente.nombre)
   const cuerpo = [m.gancho, m.linea].filter(Boolean).join(' ')
   const texto = `${m.saludo}${nombre ? ` ${nombre}` : ''}! 👋\n\n${cuerpo}\n\n${m.cierre}\n${link}`
   const textoPlantilla = cuerpo.replace(/\s+/g, ' ').trim().slice(0, 900)
   return { texto, textoPlantilla }
+}
+
+/**
+ * Completa la marca del beneficio con la línea real del día. Si el dueño la borró y el mensaje lleva
+ * beneficio, va antes del último párrafo (el cierre): el cliente siempre se entera de lo que tiene.
+ */
+export function conBeneficio(texto: string, linea: string | null): string {
+  const limpio = texto.replace(/\r\n/g, '\n').trim()
+  if (limpio.includes(MARCA_BENEFICIO)) {
+    return limpio.split(MARCA_BENEFICIO).join(linea ?? '')
+      .replace(/[ \t]+\n/g, '\n').replace(/[ \t]{2,}/g, ' ').replace(/\n{3,}/g, '\n\n').trim()
+  }
+  if (!linea) return limpio
+  const parrafos = limpio.split(/\n{2,}/)
+  if (parrafos.length < 2) return `${limpio}\n\n${linea}`
+  return [...parrafos.slice(0, -1), linea, parrafos[parrafos.length - 1]].join('\n\n')
 }
 
 /** Carrito en el formato durable de los links (`v2:`), sin precios ni nombres. */
