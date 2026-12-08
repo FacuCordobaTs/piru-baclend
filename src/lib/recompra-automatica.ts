@@ -1,11 +1,10 @@
 // src/lib/recompra-automatica.ts
 //
-// Recompra en piloto automático: el dueño elige un ritmo (N mensajes por día durante D días) y un
-// presupuesto diario, y se olvida. Cada día, desde las 9, se arma sola la tanda del día con los
+// Recompra en piloto automático: el ritmo es fijo (10 mensajes por día durante 2 semanas); el dueño
+// elige un presupuesto diario, revisa los mensajes y se olvida. Cada día, desde las 9, se arma sola la tanda del día con los
 // clientes que más conviene y sale por el WhatsApp vinculado, repartida en el día. Reglas puras; la
 // escritura vive en routes/recompra-tandas.ts.
 
-import { LIMITE_DIARIO_VINCULADO } from './whatsapp-vinculado'
 import {
   opcionesDeTexto,
   planificarTanda,
@@ -21,15 +20,9 @@ import {
 
 export type EstadoAutomatica = 'activa' | 'pausada' | 'terminada'
 
-/** Los ritmos que se ofrecen de un toque. El dueño también puede elegir otro. */
-export const RITMOS = [
-  { porDia: 10, dias: 14 },
-  { porDia: 20, dias: 7 },
-  { porDia: 30, dias: 5 },
-] as const
-
-export const POR_DIA_MAXIMO = LIMITE_DIARIO_VINCULADO
-export const DIAS_MAXIMO = 30
+/** El ritmo es fijo y no se puede configurar más que esto: 10 por día durante 2 semanas. */
+export const POR_DIA_MAXIMO = 10
+export const DIAS_MAXIMO = 14
 /** Desde qué hora (Argentina) se arma la tanda del día, y hasta cuál todavía conviene armarla. */
 export const HORA_ARMADO_DESDE = 9
 export const HORA_ARMADO_HASTA = 20
