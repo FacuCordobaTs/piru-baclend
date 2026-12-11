@@ -497,6 +497,18 @@ export const itemPedidoUnificado = mysqlTable("item_pedido_unificado", {
   clienteId: int("cliente_id").references(() => cliente.id, { onDelete: 'set null' }),
 });
 
+// Pantalla de cocina (módulo `kds`): ítems que la cocina ya terminó. Tabla aparte para que la
+// lista de pedidos del panel no dependa de ella. Sin fila = pendiente. Migración add_modulo_kds.sql.
+export const kdsItemListo = mysqlTable("kds_item_listo", {
+  itemPedidoId: int("item_pedido_id").primaryKey().references(() => itemPedidoUnificado.id, { onDelete: 'cascade' }),
+  pedidoId: int("pedido_id").references(() => pedidoUnificado.id, { onDelete: 'cascade' }).notNull(),
+  restauranteId: int("restaurante_id").references(() => restaurante.id, { onDelete: 'cascade' }).notNull(),
+  listoAt: timestamp("listo_at").defaultNow().notNull(),
+}, (table) => [
+  index("idx_kds_item_listo_pedido").on(table.pedidoId),
+  index("idx_kds_item_listo_restaurante").on(table.restauranteId),
+]);
+
 // Ledger de mutaciones POS. El actor se mantiene nullable para el historial previo.
 export const pedidoUnificadoAuditoria = mysqlTable("pedido_unificado_auditoria", {
   id: int("id").primaryKey().autoincrement(),

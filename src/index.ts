@@ -45,6 +45,7 @@ import { mensajesRoute } from './routes/mensajes';
 import { modulosRoute } from './routes/modulos';
 import { planesTiendaRoute } from './routes/planes-tienda';
 import { stockRoute } from './routes/stock';
+import { kdsRoute } from './routes/kds';
 import { puntosRoute } from './routes/puntos';
 import { pagoRoute } from './routes/pago';
 import { internoRoute } from './routes/interno';
@@ -277,6 +278,7 @@ app.basePath('/api')
   .route('/modulos', modulosRoute)
   .route('/planes-tienda', planesTiendaRoute)
   .route('/stock', stockRoute)
+  .route('/kds', kdsRoute)
   .route('/puntos', puntosRoute)
   .route('/staff', staffLoginRoute)
   .route('/staff', staffRoute)

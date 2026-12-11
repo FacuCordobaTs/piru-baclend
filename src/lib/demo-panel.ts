@@ -93,6 +93,8 @@ const MUTACIONES_PERMITIDAS: { permitido: RegExp; excepto?: RegExp }[] = [
   { permitido: /^\/api\/(?:mesas-locales|zona-delivery|repartidores|notificacion)(?:\/|$)/ },
   { permitido: /^\/api\/(?:marketing|codigo-descuento|puntos)(?:\/|$)/, excepto: /\/enviar-whatsapp$/ },
   { permitido: /^\/api\/datos-ejemplo$/ },
+  // Tachar ítems en la pantalla de cocina.
+  { permitido: /^\/api\/kds(?:\/|$)/ },
   // Activar un módulo incluido es gratis; uno pago responde 409 antes de tocar nada.
   { permitido: /^\/api\/modulos\/[a-z0-9_]+\/activar$/ },
 ]

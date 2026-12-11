@@ -45,6 +45,7 @@ export const MODULE_KEYS = {
   CRECIMIENTO: 'crecimiento',
   DIAS_FLOJOS: 'dias_flojos',
   CIERRE_TURNO_MANUAL: 'cierre_turno_manual',
+  KDS: 'kds',
   // Capacidades que sólo da un plan de tienda (ver lib/planes-tienda.ts).
   DISENO_PERSONALIZADO: 'diseno_personalizado',
   CODIGO_FUENTE: 'codigo_fuente',
